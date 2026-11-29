@@ -33,6 +33,7 @@ _ARTIFACT_ID = re.compile(r"[0-9a-f]{32}")
 _DISCARD_TIMEOUT = 5.0
 _DISCARD_PAUSE = 0.05
 _IN_USE = frozenset((5, 32, 145))  # Windows: access denied, sharing violation, directory not empty
+_WORKER_ARGUMENTS = ("-m", "anf.service", "_worker")
 
 
 class QueueFull(Exception):
@@ -71,7 +72,17 @@ class _Job:
 
 
 def _worker_command():
-    return [sys.executable, "-I", "-m", "anf.service", "_worker"]
+    """Return the command line and environment that start one isolated interpreter.
+
+    On Windows a venv's python.exe is a launcher that runs the real interpreter as a child
+    process, and ending the launcher can leave that child running. There the worker is started
+    as the real interpreter itself, told about its environment the way the launcher does.
+    """
+    executable, environment = sys.executable, None
+    base = sys._base_executable
+    if sys.platform == "win32" and base != executable and os.path.isfile(base):
+        executable, environment = base, {**os.environ, "__PYVENV_LAUNCHER__": executable}
+    return [executable, "-I", *_WORKER_ARGUMENTS], environment
 
 
 def _now():
@@ -285,9 +296,10 @@ class JobManager:
             try:
                 job.staging = Path(tempfile.mkdtemp(prefix=_STAGING_PREFIX, dir=self.workspace))
                 (job.staging / REQUEST).write_bytes(job.request)
-                job.process = subprocess.Popen([*_worker_command(), str(job.staging)], cwd=job.staging,
-                                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                               stderr=subprocess.DEVNULL)
+                command, environment = _worker_command()
+                job.process = subprocess.Popen([*command, str(job.staging)], cwd=job.staging,
+                                               env=environment, stdin=subprocess.DEVNULL,
+                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except OSError:
                 _finish(job, "failed", _worker_error())
                 _discard(job)
