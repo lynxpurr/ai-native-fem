@@ -39,6 +39,7 @@
     "anf/reporting.py",
     "anf/service/__init__.py",
     "anf/service/__main__.py",
+    "anf/service/http.py",
     "anf/service/jobs.py",
     "anf/service/worker.py",
     "anf/stability.py",

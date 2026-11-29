@@ -5,6 +5,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -34,6 +35,7 @@ _DISCARD_TIMEOUT = 5.0
 _DISCARD_PAUSE = 0.05
 _IN_USE = frozenset((5, 32, 145))  # Windows: access denied, sharing violation, directory not empty
 _WORKER_ARGUMENTS = ("-m", "anf.service", "_worker")
+_LOG = logging.getLogger("anf.service")
 
 
 class QueueFull(Exception):
@@ -145,6 +147,13 @@ def _response(job, code):
 
 def _finish(job, status, error):
     job.record.update(status=status, error=error, finished_at=_now())
+    _announce(job)
+
+
+def _announce(job):
+    """Log a job's ID, status and input hash; never its declaration."""
+    record = job.record
+    _LOG.info("job %s %s %s", record["id"], record["status"], record["analysis"]["input_hash"])
 
 
 def _discard(job):
@@ -265,13 +274,10 @@ class JobManager:
             runner.join()
 
     def _clear_staging(self):
-        """Drop staging directories left by an earlier process; published artifacts stay."""
+        """Drop staging directories left by an earlier process; files and published artifacts stay."""
         for entry in self.workspace.iterdir():
-            if entry.name.startswith(_STAGING_PREFIX):
-                if entry.is_dir() and not entry.is_symlink():
-                    shutil.rmtree(entry)
-                else:
-                    entry.unlink()
+            if entry.name.startswith(_STAGING_PREFIX) and entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
 
     def _loop(self):
         while True:
@@ -342,4 +348,5 @@ class JobManager:
             job.record.update(status="succeeded", result=summary, finished_at=_now())
         else:
             job.record.update(status="failed", error=failure, diagnostic_artifact_id=identity, finished_at=_now())
+        _announce(job)
         _discard(job)

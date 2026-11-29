@@ -20,6 +20,7 @@ sparse = ["scipy>=1.17.1,<1.19"]
 [project.scripts]
 anf = "anf.cli:main"
 anf-mcp = "anf.mcp_server:main"
+anf-service = "anf.service:main"
 
 [project.urls]
 Repository = "https://github.com/lynxpurr/ai-native-fem"
