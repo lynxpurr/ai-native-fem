@@ -1,9 +1,12 @@
 """Exercise the optional local job service in process, with real and stand-in workers."""
 
+from contextlib import contextmanager
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -53,10 +56,28 @@ def started(manager, identity, seconds=30):
 
 
 def stand_in(monkeypatch, script, marker=None):
-    """Replace the real worker with a short script that can record having run."""
+    """Replace only the worker module, so a stand-in runs through the same interpreter selection."""
     if marker is not None:
         script = f"import pathlib\npathlib.Path({str(marker)!r}).write_text('started')\n{script}"
-    monkeypatch.setattr(jobs, "_worker_command", lambda: [sys.executable, "-I", "-c", script])
+    monkeypatch.setattr(jobs, "_WORKER_ARGUMENTS", ("-c", script))
+
+
+@contextmanager
+def holders_if_still_in_use():
+    """On Windows, name the Python processes alive when a staging directory stays in use."""
+    try:
+        yield
+    except PermissionError as error:
+        if sys.platform != "win32":
+            raise
+        try:
+            listing = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | Select-Object ProcessId,"
+                 " ParentProcessId, CommandLine | Format-List"], capture_output=True, text=True).stdout
+        except OSError:
+            raise error from None
+        raise PermissionError(f"{error}\nPython processes at the time:\n{listing}") from error
 
 
 def encoded(value):
@@ -187,7 +208,8 @@ def test_cancelled_queued_job_never_starts_its_worker(service, monkeypatch, tmp_
     queued = manager.submit(source("models/thin-q4.json"))["id"]
     assert manager.cancel(queued)["status"] == "cancelled"
     assert manager.cancel(queued) == manager.get(queued)
-    assert manager.cancel(running)["status"] == "cancelled"
+    with holders_if_still_in_use():
+        assert manager.cancel(running)["status"] == "cancelled"
     assert not marker.exists()
     records = [manager.get(running), manager.get(queued)]
     assert [record["error"]["stage"] for record in records] == ["solve", "queue"]
@@ -202,12 +224,79 @@ def test_cancelling_a_running_job_ends_its_worker(service, monkeypatch):
     identity = manager.submit(source("models/cantilever.json"))["id"]
     started(manager, identity)
     assert any(workspace.glob(".anf-service-*"))
-    record = manager.cancel(identity)
+    with holders_if_still_in_use():
+        record = manager.cancel(identity)
     assert record["status"] == "cancelled" and record["result"] is None
     assert record["error"]["code"] == "cancelled"
     assert manager._jobs[identity].process.poll() is not None
     assert not list(workspace.iterdir())
     assert manager.cancel(identity) == record
+
+
+def in_use(path):
+    """The error Windows raises for a directory a just-killed worker still holds."""
+    error = PermissionError(13, "The process cannot access the file because it is being used by another process",
+                            str(path))
+    error.winerror = 32  # set by the operating system only on Windows
+    return error
+
+
+def test_staging_removal_waits_for_a_killed_worker_to_release_it(service, monkeypatch):
+    real, attempts = shutil.rmtree, []
+
+    def released_late(path, *args, **kwargs):
+        attempts.append(path)
+        if len(attempts) < 3:
+            raise in_use(path)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(jobs.shutil, "rmtree", released_late)
+    monkeypatch.setattr(jobs, "_DISCARD_PAUSE", 0)
+    stand_in(monkeypatch, _SLEEP)
+    manager, workspace = service()
+    identity = manager.submit(source("models/cantilever.json"))["id"]
+    started(manager, identity)
+    with holders_if_still_in_use():
+        assert manager.cancel(identity)["status"] == "cancelled"
+    assert len(attempts) == 3 and not list(workspace.iterdir())
+
+
+def test_staging_removal_gives_up_when_the_directory_stays_in_use(service, monkeypatch):
+    attempts = []
+
+    def never_released(path, *args, **kwargs):
+        attempts.append(path)
+        raise in_use(path)
+
+    monkeypatch.setattr(jobs.shutil, "rmtree", never_released)
+    monkeypatch.setattr(jobs, "_DISCARD_TIMEOUT", 0.0)
+    stand_in(monkeypatch, _SLEEP)
+    manager, _ = service()
+    identity = manager.submit(source("models/cantilever.json"))["id"]
+    started(manager, identity)
+    with pytest.raises(PermissionError):
+        manager.cancel(identity)
+    assert len(attempts) == 1
+    assert manager.get(identity)["status"] == "cancelled"
+    assert manager._jobs[identity].process.poll() is not None
+
+
+def test_staging_removal_does_not_retry_other_errors(service, monkeypatch):
+    attempts = []
+
+    def denied(path, *args, **kwargs):
+        attempts.append(path)
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(jobs.shutil, "rmtree", denied)
+    monkeypatch.setattr(jobs, "_DISCARD_PAUSE", 0)
+    stand_in(monkeypatch, _SLEEP)
+    manager, _ = service()
+    identity = manager.submit(source("models/cantilever.json"))["id"]
+    started(manager, identity)
+    with pytest.raises(PermissionError):
+        manager.cancel(identity)
+    assert len(attempts) == 1
 
 
 @pytest.mark.parametrize("script", [
@@ -246,7 +335,8 @@ def test_queue_limit_rejects_the_next_submission(service, monkeypatch):
     waiting = [manager.submit(source("models/cantilever.json"))["id"] for _ in range(2)]
     with pytest.raises(QueueFull):
         manager.submit(source("models/cantilever.json"))
-    manager.shutdown()
+    with holders_if_still_in_use():
+        manager.shutdown()
     records = [manager.get(identity) for identity in (running, *waiting)]
     assert all(record["status"] == "cancelled" and record["error"]["code"] == "cancelled"
                for record in records)
@@ -273,6 +363,30 @@ def test_job_record_and_summary_stay_within_their_budgets(service, monkeypatch):
 def test_limits_cannot_exceed_their_design_candidates(values):
     with pytest.raises(ValueError):
         Limits(**values)
+
+
+def test_worker_command_skips_a_windows_venv_launcher(monkeypatch):
+    arguments = ["-I", "-m", "anf.service", "_worker"]
+    monkeypatch.setattr(sys, "platform", "win32")
+    command, environment = jobs._worker_command()
+    if sys._base_executable == sys.executable or not os.path.isfile(sys._base_executable):
+        assert command == [sys.executable, *arguments] and environment is None
+    else:
+        assert command == [sys._base_executable, *arguments]
+        assert environment == {**os.environ, "__PYVENV_LAUNCHER__": sys.executable}
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert jobs._worker_command() == ([sys.executable, *arguments], None)
+
+
+def test_worker_started_as_the_base_interpreter_finds_the_package(service, monkeypatch):
+    if sys._base_executable == sys.executable or not os.path.isfile(sys._base_executable):
+        pytest.skip("not running from a virtual environment")
+    monkeypatch.setattr(sys, "platform", "win32")
+    manager, workspace = service()
+    record = settled(manager, manager.submit(source("models/cantilever.json"))["id"])
+    assert record["status"] == "succeeded"
+    artifact = load_result(workspace / record["result"]["artifact_id"])
+    assert artifact.input_hash == record["analysis"]["input_hash"]
 
 
 def test_core_entries_do_not_import_the_service():
