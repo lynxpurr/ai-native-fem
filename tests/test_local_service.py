@@ -4,6 +4,7 @@ import importlib.util
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -208,6 +209,71 @@ def test_cancelling_a_running_job_ends_its_worker(service, monkeypatch):
     assert manager._jobs[identity].process.poll() is not None
     assert not list(workspace.iterdir())
     assert manager.cancel(identity) == record
+
+
+def in_use(path):
+    """The error Windows raises for a directory a just-killed worker still holds."""
+    error = PermissionError(13, "The process cannot access the file because it is being used by another process",
+                            str(path))
+    error.winerror = 32  # set by the operating system only on Windows
+    return error
+
+
+def test_staging_removal_waits_for_a_killed_worker_to_release_it(service, monkeypatch):
+    real, attempts = shutil.rmtree, []
+
+    def released_late(path, *args, **kwargs):
+        attempts.append(path)
+        if len(attempts) < 3:
+            raise in_use(path)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(jobs.shutil, "rmtree", released_late)
+    monkeypatch.setattr(jobs, "_DISCARD_PAUSE", 0)
+    stand_in(monkeypatch, _SLEEP)
+    manager, workspace = service()
+    identity = manager.submit(source("models/cantilever.json"))["id"]
+    started(manager, identity)
+    assert manager.cancel(identity)["status"] == "cancelled"
+    assert len(attempts) == 3 and not list(workspace.iterdir())
+
+
+def test_staging_removal_gives_up_when_the_directory_stays_in_use(service, monkeypatch):
+    attempts = []
+
+    def never_released(path, *args, **kwargs):
+        attempts.append(path)
+        raise in_use(path)
+
+    monkeypatch.setattr(jobs.shutil, "rmtree", never_released)
+    monkeypatch.setattr(jobs, "_DISCARD_TIMEOUT", 0.0)
+    stand_in(monkeypatch, _SLEEP)
+    manager, _ = service()
+    identity = manager.submit(source("models/cantilever.json"))["id"]
+    started(manager, identity)
+    with pytest.raises(PermissionError):
+        manager.cancel(identity)
+    assert len(attempts) == 1
+    assert manager.get(identity)["status"] == "cancelled"
+    assert manager._jobs[identity].process.poll() is not None
+
+
+def test_staging_removal_does_not_retry_other_errors(service, monkeypatch):
+    attempts = []
+
+    def denied(path, *args, **kwargs):
+        attempts.append(path)
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(jobs.shutil, "rmtree", denied)
+    monkeypatch.setattr(jobs, "_DISCARD_PAUSE", 0)
+    stand_in(monkeypatch, _SLEEP)
+    manager, _ = service()
+    identity = manager.submit(source("models/cantilever.json"))["id"]
+    started(manager, identity)
+    with pytest.raises(PermissionError):
+        manager.cancel(identity)
+    assert len(attempts) == 1
 
 
 @pytest.mark.parametrize("script", [

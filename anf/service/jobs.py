@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 from uuid import uuid4
 
@@ -29,6 +30,9 @@ QUEUE_LIMIT = 16
 TERMINAL = frozenset(("succeeded", "failed", "cancelled"))
 _STAGING_PREFIX = ".anf-service-"
 _ARTIFACT_ID = re.compile(r"[0-9a-f]{32}")
+_DISCARD_TIMEOUT = 5.0
+_DISCARD_PAUSE = 0.05
+_IN_USE = frozenset((5, 32, 145))  # Windows: access denied, sharing violation, directory not empty
 
 
 class QueueFull(Exception):
@@ -133,9 +137,24 @@ def _finish(job, status, error):
 
 
 def _discard(job):
-    if job.staging is not None:
-        shutil.rmtree(job.staging)
-        job.staging = None
+    """Drop a job's staging directory.
+
+    On Windows the directory of a worker that was just killed can stay in use for a
+    moment, so a sharing violation is retried for a short time before it is raised.
+    """
+    if job.staging is None:
+        return
+    path, deadline = job.staging, time.monotonic() + _DISCARD_TIMEOUT
+    while True:
+        try:
+            shutil.rmtree(path)
+        except PermissionError as error:
+            if getattr(error, "winerror", None) not in _IN_USE or time.monotonic() >= deadline:
+                raise
+            time.sleep(_DISCARD_PAUSE)
+        else:
+            job.staging = None
+            return
 
 
 def _terminate(job, status, error):
