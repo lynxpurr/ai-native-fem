@@ -1,23 +1,37 @@
 """Exercise the optional local job service in process, with real and stand-in workers."""
 
 from contextlib import contextmanager
+import http.client
+import importlib.metadata
 import importlib.util
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
+import socket
+import stat
 import subprocess
 import sys
+import sysconfig
+import threading
 import time
+import urllib.error
+import urllib.request
+from uuid import uuid4
 
 import numpy as np
 import pytest
 
+from anf import service as anf_service
 from anf.application import run_analysis
 from anf.artifacts import load_result, save_result
 from anf.model import ModelValidationError, canonical_input_hash
+from anf.service import http as anf_http
 from anf.service import jobs
+from anf.service.http import main
 from anf.service.jobs import JobManager, Limits, QueueFull
 
 _EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
@@ -25,6 +39,10 @@ _TERMINAL = frozenset(("succeeded", "failed", "cancelled"))
 _SLEEP = "import time\ntime.sleep(60)"
 _WORKER_ERROR = {"code": "worker_error", "path": "",
                  "message": "The local worker did not complete a usable result.", "stage": "worker"}
+_HOST = "127.0.0.1"
+_TOKEN = ".anf-service-token"
+_RECORD_KEYS = {"id", "status", "analysis", "timeout_seconds", "created_at", "started_at", "finished_at",
+                "error", "result"}
 
 
 def source(path):
@@ -322,7 +340,7 @@ def test_startup_clears_stale_staging_and_keeps_artifacts(service):
     (workspace / ".anf-service-stale" / "request.json").write_text("{}")
     (workspace / ".anf-service-stray").write_text("")
     fresh, _ = service("workspace")
-    assert [entry.name for entry in workspace.iterdir()] == [identity]
+    assert sorted(entry.name for entry in workspace.iterdir()) == [".anf-service-stray", identity]
     assert fresh.artifact(identity) == record["result"]
     assert fresh.get(record["id"]) is None
 
@@ -430,3 +448,527 @@ def test_cli_mcp_and_service_agree(tmp_path, service, path, reference):
     cli, job = load_result(directories[0]), load_result(directories[2])
     for name, array in cli.arrays.items():
         np.testing.assert_array_equal(job.arrays[name], array)
+
+
+# The HTTP front end: every test below talks to a Service over a real loopback socket.
+
+_HOST = "127.0.0.1"
+_TOKEN = ".anf-service-token"
+_RECORD_KEYS = {"id", "status", "analysis", "timeout_seconds", "created_at", "started_at", "finished_at",
+                "error", "result"}
+
+
+class Reply:
+    """One parsed HTTP/1.0 response, read until the server closes the connection."""
+
+    def __init__(self, raw):
+        head, _, body = raw.partition(b"\r\n\r\n")
+        lines = head.decode("iso-8859-1").split("\r\n")
+        self.version, self.status, _ = lines[0].split(" ", 2)
+        self.headers = {name.strip().lower(): value.strip()
+                        for name, _, value in (line.partition(":") for line in lines[1:])}
+        self.payload = json.loads(body) if body else None
+        self.raw = raw
+
+    @property
+    def error(self):
+        return self.payload["error"]
+
+
+def wire(method, path, port, body=None, headers=(), token=None, host=f"{_HOST}:%d",
+         content_type="application/json", length=True):
+    """Build a raw HTTP/1.0 request; `host=None` sends no Host header at all."""
+    lines = [f"{method} {path} HTTP/1.0"]
+    if host is not None:
+        lines.append(f"Host: {host % port if '%d' in host else host}")
+    lines += [f"{name}: {value}" for name, value in headers]
+    if token is not None:
+        lines.append(f"Authorization: Bearer {token}")
+    if body is not None:
+        if content_type is not None:
+            lines.append(f"Content-Type: {content_type}")
+        if length:
+            lines.append(f"Content-Length: {len(body)}")
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + (body or b"")
+
+
+def exchange(port, request, read=True):
+    """Send raw bytes; return the whole response, or nothing when the client leaves without reading."""
+    with socket.create_connection((_HOST, port), timeout=10) as client:
+        client.sendall(request)
+        chunks = []
+        if read:
+            while chunk := client.recv(65536):
+                chunks.append(chunk)
+    return Reply(b"".join(chunks)) if read else None
+
+
+def call(service, method, path, **kwargs):
+    kwargs.setdefault("token", service.token)
+    return exchange(service.port, wire(method, path, service.port, **kwargs))
+
+
+def submit(service, document, **kwargs):
+    return call(service, "POST", "/api/v1/analyses", body=json.dumps(document).encode(), **kwargs)
+
+
+def polled(service, location, seconds=30):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        reply = call(service, "GET", location)
+        if reply.payload["status"] in _TERMINAL:
+            return reply
+        time.sleep(0.01)
+    raise AssertionError(f"job at {location} is still {reply.payload['status']}")
+
+
+@pytest.fixture
+def http_service(tmp_path):
+    services = []
+
+    def create(limits=None, name="workspace"):
+        workspace = tmp_path / name
+        workspace.mkdir()
+        service = anf_service.Service(workspace, limits=limits)
+        service.start()
+        services.append(service)
+        return service, workspace
+
+    yield create
+    for service in services:
+        service.close()
+
+
+def test_the_service_listens_on_loopback_and_reports_its_limits(http_service):
+    service, _ = http_service()
+    assert service._server.server_address == (_HOST, service.port) and service.port > 0
+    assert service._server.server_name == _HOST   # bound without a reverse name lookup
+    assert service.hosts == {f"{_HOST}:{service.port}", f"localhost:{service.port}"}
+    for host in (f"{_HOST}:%d", "localhost:%d", "LOCALHOST:%d"):
+        reply = call(service, "GET", "/api/v1/capabilities", host=host)
+        assert (reply.version, reply.status) == ("HTTP/1.0", "200")
+        assert reply.headers["connection"] == "close"
+        assert reply.headers["content-type"] == "application/json"
+    assert reply.payload == {"version": importlib.metadata.version("ai-native-fem"),
+                             "default_job_seconds": 120, "max_job_seconds": 600,
+                             "request_bytes": 1024 * 1024, "queue": 16, "concurrency": 1}
+    other, _ = http_service(Limits(default_timeout=30, max_timeout=90), name="other")
+    caps = call(other, "GET", "/api/v1/capabilities").payload
+    assert (caps["default_job_seconds"], caps["max_job_seconds"]) == (30, 90)
+
+
+@pytest.mark.parametrize(("headers", "token", "host", "status", "code"), [
+    ((), None, f"{_HOST}:%d", "401", "unauthorized"),
+    ((), "0" * 64, f"{_HOST}:%d", "401", "unauthorized"),
+    ((("Authorization", "Basic abc"),), None, f"{_HOST}:%d", "401", "unauthorized"),
+    ((("Authorization", f"Bearer {'f' * 64} extra"),), None, f"{_HOST}:%d", "401", "unauthorized"),
+    ((("Origin", "http://127.0.0.1"),), "valid", f"{_HOST}:%d", "403", "origin_rejected"),
+    ((("Origin", "null"),), "valid", f"{_HOST}:%d", "403", "origin_rejected"),
+    ((), "valid", "evil.example:%d", "403", "host_rejected"),
+    ((), "valid", f"{_HOST}:%d0", "403", "host_rejected"),
+    ((), "valid", None, "403", "host_rejected"),
+])
+def test_every_request_passes_the_host_origin_and_token_gates(http_service, headers, token, host, status, code):
+    service, _ = http_service()
+    credential = service.token if token == "valid" else token
+    reply = call(service, "GET", "/api/v1/capabilities", headers=headers, token=credential, host=host)
+    assert (reply.version, reply.status) == ("HTTP/1.0", status)
+    assert set(reply.error) == {"code", "path", "message"} and reply.error["code"] == code
+    assert reply.error["path"] == "" and reply.error["message"]
+    assert reply.headers["connection"] == "close"
+    assert ("www-authenticate" in reply.headers) == (status == "401")
+    assert b"<html" not in reply.raw.lower() and b"Traceback" not in reply.raw
+
+
+def test_a_submitted_job_is_located_polled_and_read_back(http_service):
+    service, workspace = http_service()
+    model, reference = source("models/cantilever.json"), "cantilever.closed-form.v1"
+    accepted = submit(service, {"model": model, "options": {"reference": reference}})
+    assert (accepted.version, accepted.status) == ("HTTP/1.0", "202")
+    record = accepted.payload
+    assert accepted.headers["location"] == f"/api/v1/jobs/{record['id']}"
+    assert set(record) == _RECORD_KEYS and record["status"] == "queued"
+    assert record["analysis"] == {"input_hash": canonical_input_hash(model), "schema_version": "1.0",
+                                  "reference": reference, "backend": "dense"}
+    final = polled(service, accepted.headers["location"])
+    assert final.status == "200" and final.payload["status"] == "succeeded"
+    identity = final.payload["result"]["artifact_id"]
+    artifact = call(service, "GET", f"/api/v1/artifacts/{identity}")
+    assert artifact.status == "200" and artifact.payload == final.payload["result"]
+    assert load_result(workspace / identity).input_hash == record["analysis"]["input_hash"]
+    assert call(service, "GET", f"/api/v1/jobs/{record['id']}?verbose=1").payload == final.payload
+    unknown = uuid4().hex
+    for method, path in (("GET", f"/api/v1/jobs/{unknown}"), ("GET", f"/api/v1/artifacts/{unknown}"),
+                         ("POST", f"/api/v1/jobs/{unknown}/cancel")):
+        reply = call(service, method, path)
+        assert (reply.status, reply.error["code"]) == ("404", "not_found")
+
+
+def test_an_ordinary_http_client_can_use_the_service(http_service):
+    service, _ = http_service()
+    address = f"http://{_HOST}:{service.port}"
+    connection = http.client.HTTPConnection(_HOST, service.port, timeout=10)
+    connection.request("GET", "/api/v1/capabilities", headers={"Authorization": f"Bearer {service.token}"})
+    response = connection.getresponse()
+    assert response.version == 10 and response.status == 200 and response.will_close
+    assert json.loads(response.read())["queue"] == 16
+    connection.close()
+    request = urllib.request.Request(f"{address}/api/v1/capabilities",
+                                     headers={"Authorization": f"Bearer {service.token}"})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        assert response.status == 200 and json.loads(response.read())["concurrency"] == 1
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        urllib.request.urlopen(urllib.request.Request(f"{address}/api/v1/capabilities"), timeout=10)
+    assert refused.value.code == 401
+    assert json.loads(refused.value.read())["error"]["code"] == "unauthorized"
+
+
+@pytest.mark.parametrize(("document", "error_code", "path"), [
+    ({"model": source("models/cantilever.json"), "retries": 3}, "unknown_field", "/retries"),
+    ({}, "missing_field", "/model"),
+    ({"model": {"schema_version": "1.0"}}, "missing_field", "/model/problem_type"),
+    ({"model": source("models/cantilever.json"), "options": {"backend": "cuda"}},
+     "unsupported_backend", "/options/backend"),
+    ({"model": source("models/cantilever.json"), "options": {"reference": "nope"}},
+     "unsupported_reference", "/options/reference"),
+    ({"model": source("models/cantilever.json"), "timeout_seconds": 601}, "invalid_value", "/timeout_seconds"),
+    ({"model": source("models/cantilever.json"), "timeout_seconds": 0}, "invalid_value", "/timeout_seconds"),
+    ({"model": source("models/cantilever.json"), "timeout_seconds": 2.5}, "invalid_value", "/timeout_seconds"),
+    ({"model": source("models/cantilever.json"), "timeout_seconds": True}, "invalid_type", "/timeout_seconds"),
+    ({"model": "cantilever"}, "invalid_json", "/model"),
+    ({"model": [source("models/cantilever.json")]}, "invalid_type", "/model"),
+])
+def test_invalid_submissions_are_refused_before_the_queue(http_service, document, error_code, path):
+    service, workspace = http_service()
+    reply = submit(service, document)
+    assert reply.status == "400" and reply.error["code"] == error_code and reply.error["path"] == path
+    assert service.manager._jobs == {}
+    assert [entry.name for entry in workspace.iterdir()] == [_TOKEN]
+
+
+@pytest.mark.parametrize(("body", "kwargs", "status", "error_code"), [
+    (b"{not json", {}, "400", "invalid_json"),
+    (b'{"model": {}, "model": {}}', {}, "400", "duplicate_field"),
+    (b"[]", {}, "400", "invalid_request"),
+    (b"", {}, "400", "invalid_json"),
+    (b"\xff\xfe\x00", {}, "400", "invalid_json"),
+    (b"{}", {}, "400", "missing_field"),
+    (b"{}", {"length": False}, "411", "length_required"),
+    (b"{}", {"length": False, "headers": (("Transfer-Encoding", "chunked"),)}, "400", "invalid_request"),
+    (b"{}", {"length": False, "headers": (("Content-Length", "soon"),)}, "400", "invalid_request"),
+    (b"{}", {"length": False, "headers": (("Content-Length", "2"), ("Content-Length", "2"))}, "400",
+     "invalid_request"),
+    (b"{}", {"headers": (("Expect", "100-continue"),)}, "417", "expectation_not_supported"),
+    (b"{}", {"content_type": "text/plain"}, "415", "unsupported_media_type"),
+    (b"{}", {"content_type": None}, "415", "unsupported_media_type"),
+])
+def test_malformed_bodies_are_refused_with_json(http_service, body, kwargs, status, error_code):
+    service, workspace = http_service()
+    reply = call(service, "POST", "/api/v1/analyses", body=body, **kwargs)
+    assert reply.status == status and reply.error["code"] == error_code
+    assert service.manager._jobs == {}
+    assert [entry.name for entry in workspace.iterdir()] == [_TOKEN]
+
+
+def test_an_oversized_body_is_refused_without_being_read(http_service):
+    service, workspace = http_service()
+    request = wire("POST", "/api/v1/analyses", service.port, body=b"{}", token=service.token, length=False,
+                   headers=(("Content-Length", str(1024 * 1024 + 1)),))
+    reply = exchange(service.port, request)
+    assert (reply.status, reply.error) == ("413", {"code": "size_limit", "path": "",
+                                                   "message": "Requests are limited to 1 MiB."})
+    assert service.manager._jobs == {}
+    assert [entry.name for entry in workspace.iterdir()] == [_TOKEN]
+
+
+def test_wrong_routes_and_methods_are_refused_with_json(http_service):
+    service, _ = http_service()
+    job, body = f"/api/v1/jobs/{uuid4().hex}", b"{}"
+    cases = [
+        (wire("GET", "/api/v1/analyses", service.port, token=service.token), "405", "method_not_allowed", "POST"),
+        (wire("POST", "/api/v1/capabilities", service.port, body=body, token=service.token), "405",
+         "method_not_allowed", "GET"),
+        (wire("POST", job, service.port, body=body, token=service.token), "405", "method_not_allowed", "GET"),
+        (wire("GET", job + "/", service.port, token=service.token), "404", "not_found", None),
+        (wire("GET", job + "/extra", service.port, token=service.token), "404", "not_found", None),
+        (wire("GET", "/api/v1/jobs/..%2fetc%2fpasswd", service.port, token=service.token), "400",
+         "invalid_request", None),
+        (wire("GET", "/api/v1/jobs/..%2Fetc%2Fpasswd/cancel", service.port, token=service.token), "400",
+         "invalid_request", None),
+        (wire("GET", "/api/v1/jobs/NOTHEX", service.port, token=service.token), "400", "invalid_request", None),
+        (wire("GET", "/api/v1/jobs/" + "A" * 32, service.port, token=service.token), "400", "invalid_request", None),
+        (wire("GET", "/api/v1/unknown", service.port, token=service.token), "404", "not_found", None),
+        (wire("GET", "/api/v2/capabilities", service.port, token=service.token), "404", "not_found", None),
+        (wire("GET", "/", service.port, token=service.token), "404", "not_found", None),
+        (wire("PUT", "/api/v1/analyses", service.port, body=body, token=service.token), "501",
+         "method_not_allowed", None),
+        (wire("GET", "/" + "a" * 70000, service.port, token=service.token), "414", "size_limit", None),
+        (b"GET / HTTP/9.9\r\n\r\n", "505", "invalid_request", None),
+        (b"GET / HTTPx/1.0\r\n\r\n", "400", "invalid_request", None),
+        (b"BOGUS\r\n\r\n", "400", "invalid_request", None),
+        (b"GET /\r\n\r\n", "403", "host_rejected", None),
+    ]
+    for request, status, error_code, allow in cases:
+        reply = exchange(service.port, request)
+        assert (reply.version, reply.status) == ("HTTP/1.0", status), request[:60]
+        assert set(reply.error) == {"code", "path", "message"} and reply.error["code"] == error_code, request[:60]
+        assert reply.headers.get("allow") == allow, request[:60]
+        assert reply.headers["content-type"] == "application/json", request[:60]
+        assert reply.headers["connection"] == "close", request[:60]
+        assert b"<html" not in reply.raw.lower() and b"Traceback" not in reply.raw, request[:60]
+    assert service.manager._jobs == {}
+
+
+def test_a_queue_that_is_full_refuses_the_next_submission(http_service, monkeypatch):
+    stand_in(monkeypatch, _SLEEP)
+    service, _ = http_service(Limits(queue=1))
+    running = submit(service, {"model": source("models/cantilever.json")}).payload["id"]
+    started(service.manager, running)
+    waiting = submit(service, {"model": source("models/thin-q4.json")})
+    assert waiting.status == "202"
+    refused = submit(service, {"model": source("models/thin-q4.json")})
+    assert (refused.status, refused.error) == ("429", {"code": "queue_full", "path": "",
+                                                       "message": "The queue is full; no job was created."})
+    assert len(service.manager._jobs) == 2
+    for identity in (running, waiting.payload["id"]):
+        assert call(service, "POST", f"/api/v1/jobs/{identity}/cancel").payload["status"] == "cancelled"
+
+
+def test_the_cancel_endpoint_ends_a_running_job(http_service, monkeypatch):
+    stand_in(monkeypatch, _SLEEP)
+    service, workspace = http_service()
+    identity = submit(service, {"model": source("models/cantilever.json")}).payload["id"]
+    started(service.manager, identity)
+    reply = call(service, "POST", f"/api/v1/jobs/{identity}/cancel")
+    assert reply.status == "200" and reply.payload["status"] == "cancelled"
+    assert reply.payload["error"]["code"] == "cancelled" and reply.payload["result"] is None
+    assert call(service, "POST", f"/api/v1/jobs/{identity}/cancel").payload == reply.payload
+    assert call(service, "GET", f"/api/v1/jobs/{identity}").payload == reply.payload
+    assert [entry.name for entry in workspace.iterdir()] == [_TOKEN]
+
+
+def test_protocol_input_and_job_errors_look_different_on_the_wire(http_service):
+    service, _ = http_service()
+    protocol = call(service, "GET", "/api/v1/capabilities", token=None)
+    assert (protocol.status, protocol.error["code"]) == ("401", "unauthorized")
+    invalid = submit(service, {"model": {"schema_version": "1.0"}})
+    assert (invalid.status, invalid.error["code"], invalid.error["path"]) == ("400", "missing_field",
+                                                                              "/model/problem_type")
+    model = source("models/cantilever.json")
+    model["model"]["length"] = 1e-280
+    job = polled(service, submit(service, {"model": model}).headers["location"])
+    assert (job.status, job.payload["status"]) == ("200", "failed")
+    assert job.payload["error"] == {"code": "numerical_failure", "path": "",
+                                    "message": "calculation exceeds the supported floating-point range",
+                                    "stage": "solve"}
+    diagnostic = call(service, "GET", f"/api/v1/artifacts/{job.payload['diagnostic_artifact_id']}")
+    assert diagnostic.payload["solve_status"] == "numerical_failure"
+    for response in (protocol, invalid, job):
+        assert b"<html" not in response.raw.lower() and b"Traceback" not in response.raw
+
+
+def test_a_client_that_leaves_before_the_reply_does_not_stop_its_job(http_service):
+    service, workspace = http_service()
+    request = wire("POST", "/api/v1/analyses", service.port, token=service.token,
+                   body=json.dumps({"model": source("structures/portal.json")}).encode())
+    exchange(service.port, request, read=False)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and not service.manager._jobs:
+        time.sleep(0.01)
+    [identity] = service.manager._jobs
+    assert settled(service.manager, identity)["status"] == "succeeded"
+    assert [entry.name for entry in workspace.iterdir() if entry.name != _TOKEN] != []
+
+
+def test_an_abandoned_query_does_not_change_the_job(http_service, monkeypatch):
+    stand_in(monkeypatch, _SLEEP)
+    service, _ = http_service()
+    identity = submit(service, {"model": source("models/cantilever.json"), "timeout_seconds": 1}).payload["id"]
+    started(service.manager, identity)
+    exchange(service.port, wire("GET", f"/api/v1/jobs/{identity}", service.port, token=service.token), read=False)
+    record = settled(service.manager, identity)
+    assert (record["status"], record["error"]["code"]) == ("failed", "timeout")
+
+
+def test_one_workspace_holds_one_service_at_a_time(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".anf-service-stale").mkdir()
+    (workspace / ".anf-service-stale" / "request.json").write_text("{}")
+    service = anf_service.Service(workspace)
+    try:
+        assert (workspace / ".anf-service-stale").exists() is False
+        assert service.token_file == workspace / _TOKEN and service.token_file.read_text() == service.token
+        if os.name != "nt":
+            assert stat.S_IMODE(service.token_file.stat().st_mode) == 0o600
+        live = workspace / ".anf-service-live"
+        live.mkdir()
+        with pytest.raises(anf_service.ServiceError) as caught:
+            anf_service.Service(workspace)
+        assert _TOKEN in str(caught.value)
+        assert service.token_file.read_text() == service.token and live.exists()
+        service.start()
+        assert call(service, "GET", "/api/v1/capabilities").status == "200"
+    finally:
+        service.close()
+    assert service.token_file.exists() is False
+    again = anf_service.Service(workspace)
+    again.close()
+    assert again.token != service.token
+
+
+def test_closing_the_service_cancels_unfinished_jobs(http_service, monkeypatch):
+    stand_in(monkeypatch, _SLEEP)
+    service, workspace = http_service()
+    identity = submit(service, {"model": source("models/cantilever.json")}).payload["id"]
+    started(service.manager, identity)
+    service.close()
+    record = service.manager.get(identity)
+    assert (record["status"], record["error"]["code"]) == ("cancelled", "cancelled")
+    assert list(workspace.iterdir()) == []
+    with pytest.raises(OSError):
+        socket.create_connection((_HOST, service.port), timeout=1).close()
+
+
+def test_startup_failures_leave_no_token_behind(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    holder = anf_service.Service(workspace)
+    taken = tmp_path / "taken"
+    taken.mkdir()
+    try:
+        with pytest.raises(OSError):
+            anf_service.Service(taken, port=holder.port)
+        with pytest.raises(FileNotFoundError):
+            anf_service.Service(tmp_path / "missing")
+        (workspace / "not-a-directory").write_text("")
+        with pytest.raises(ValueError):
+            anf_service.Service(workspace / "not-a-directory")
+        assert list(taken.iterdir()) == [] and sorted(entry.name for entry in workspace.iterdir()) == [
+            _TOKEN, "not-a-directory"]
+    finally:
+        holder.close()
+
+
+def test_an_unexpected_failure_is_a_json_500_without_a_traceback(http_service, monkeypatch, caplog):
+    service, _ = http_service()
+
+    def broken(identity):
+        raise RuntimeError("secret detail of the service")
+
+    monkeypatch.setattr(service.manager, "get", broken)
+    reply = call(service, "GET", f"/api/v1/jobs/{uuid4().hex}")
+    assert (reply.status, reply.error) == ("500", {"code": "internal_error", "path": "",
+                                                   "message": "The service could not process the request."})
+    assert reply.headers["connection"] == "close"
+    assert b"Traceback" not in reply.raw and b"secret detail" not in reply.raw
+    assert "unhandled error" in caplog.text
+    assert call(service, "GET", "/api/v1/capabilities").status == "200"
+
+
+def test_a_declared_body_that_never_arrives_is_refused(http_service, monkeypatch):
+    assert anf_http._Handler.timeout == anf_http._READ_TIMEOUT == 10   # the shipped value
+    monkeypatch.setattr(anf_http._Handler, "timeout", 0.5)              # shorter here: same path, less waiting
+    service, _ = http_service()
+    head = (f"POST /api/v1/analyses HTTP/1.0\r\nHost: {_HOST}:{service.port}\r\n"
+            f"Authorization: Bearer {service.token}\r\n"
+            "Content-Type: application/json\r\nContent-Length: 8\r\n\r\n").encode()   # no body follows
+    with socket.create_connection((_HOST, service.port), timeout=10) as client:
+        client.sendall(head)
+        chunks = []
+        while chunk := client.recv(65536):
+            chunks.append(chunk)
+    reply = Reply(b"".join(chunks))
+    assert (reply.status, reply.error) == ("400", {"code": "invalid_request", "path": "",
+                                                   "message": "The request body was not received in time."})
+    assert service.manager._jobs == {}
+
+
+def test_the_logs_name_the_job_but_not_its_declaration(http_service, caplog):
+    caplog.set_level(logging.INFO, logger="anf.service")
+    service, _ = http_service()
+    model = source("models/cantilever.json")
+    model["model"]["length"] = 123.456789
+    reply = submit(service, {"model": model})
+    final = polled(service, reply.headers["location"])
+    text = caplog.text
+    assert reply.payload["id"] in text and final.payload["analysis"]["input_hash"] in text
+    assert "succeeded" in text and "POST" in text and "/api/v1/analyses" in text
+    assert "123.456789" not in text and service.token not in text
+
+
+def service_command(workspace):
+    executable = Path(sysconfig.get_path("scripts")) / ("anf-service.exe" if os.name == "nt" else "anf-service")
+    if Path(anf_service.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()):
+        assert executable.is_file(), "the package must install the anf-service command"
+    base = [str(executable)] if executable.is_file() else [sys.executable, "-I", "-m", "anf.service"]
+    return [*base, "--workspace", str(workspace), "--port", "0"]
+
+
+def test_the_installed_command_starts_serves_and_stops(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    document = tmp_path / "model.json"
+    document.write_text(json.dumps(source("models/cantilever.json")), encoding="utf-8")
+    process = subprocess.Popen(service_command(workspace), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, cwd=tmp_path)
+    watchdog = threading.Timer(60, process.kill)
+    watchdog.start()
+    try:
+        ready = json.loads(process.stdout.readline())
+        assert set(ready) == {"address", "token_file", "pid"} and ready["pid"] == process.pid
+        assert Path(ready["token_file"]) == workspace / _TOKEN
+        token = (workspace / _TOKEN).read_text()
+        address = ready["address"]
+        assert address == f"http://{_HOST}:{int(address.rsplit(':', 1)[1])}"
+
+        def fetch(method, path, data=None):
+            request = urllib.request.Request(
+                address + path, method=method, data=None if data is None else json.dumps(data).encode(),
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status, response.headers.get("Location"), json.loads(response.read())
+
+        assert fetch("GET", "/api/v1/capabilities")[2]["concurrency"] == 1
+        status, location, _ = fetch("POST", "/api/v1/analyses", {"model": source("models/cantilever.json")})
+        assert status == 202 and location.startswith("/api/v1/jobs/")
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and fetch("GET", location)[2]["status"] not in _TERMINAL:
+            time.sleep(0.02)
+        record = fetch("GET", location)[2]
+        assert record["status"] == "succeeded"
+        cli = subprocess.run([sys.executable, "-I", "-m", "anf.cli", "solve", str(document), "--output", "cli",
+                              "--json"], cwd=tmp_path, check=True, capture_output=True)
+        assert json.loads(cli.stdout)["input_hash"] == record["analysis"]["input_hash"]
+        assert manifest(tmp_path / "cli")["arrays_sha256"] == (
+            manifest(workspace / record["result"]["artifact_id"])["arrays_sha256"])
+    finally:
+        if os.name == "nt":  # a Windows process cannot be asked to stop; it is terminated
+            process.kill()
+        else:
+            process.send_signal(signal.SIGTERM)
+        process.wait(30)
+        watchdog.cancel()
+    if os.name == "nt":
+        assert (workspace / _TOKEN).exists()
+    else:
+        assert process.returncode == 0
+        assert (workspace / _TOKEN).exists() is False
+    assert "anf.service" in process.stderr.read()
+
+
+def test_startup_arguments_are_checked(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    assert main(["--workspace", str(workspace), "--port", "0", "--max-job-seconds", "601"]) == 2
+    assert main(["--workspace", str(workspace), "--port", "0", "--default-job-seconds", "0"]) == 2
+    assert main(["--workspace", str(workspace)]) == 2
+    assert main(["--workspace", str(tmp_path / "missing"), "--port", "0"]) == 2
+    assert main(["--workspace", str(workspace), "--port", "http"]) == 2
+    assert list(workspace.iterdir()) == []
+
+
+def test_the_worker_dispatch_rejects_bad_invocations():
+    usage = [sys.executable, "-I", "-m", "anf.service", "_worker"]
+    assert subprocess.run(usage, capture_output=True).returncode == 2
+    assert subprocess.run([*usage, "missing-directory"], capture_output=True).returncode == 1
