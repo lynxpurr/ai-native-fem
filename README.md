@@ -171,6 +171,15 @@ python -m pip install "./ai_native_fem-0.1.0a10-py3-none-any.whl[mcp]"
 Configure your client to launch `anf-mcp --workspace PATH`. Use an existing
 writable directory for the local artifacts.
 
+## Run the local HTTP service
+
+The base installation also ships an optional loopback service for queued
+analyses. Start it explicitly with `anf-service --workspace PATH --port 0`,
+read the one-line JSON ready message, and send JSON requests under `/api/v1`
+with the per-run bearer token from the workspace. The CLI and MCP server run
+without it, and the service needs no extra.
+[Local service guide](docs/local-service.md)
+
 ## Supported models and verification
 
 - **Cantilever.** One-plane Euler–Bernoulli bending under a tip force, uniform
