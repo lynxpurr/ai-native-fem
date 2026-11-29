@@ -884,6 +884,24 @@ def test_a_declared_body_that_never_arrives_is_refused(http_service, monkeypatch
     assert service.manager._jobs == {}
 
 
+def test_a_service_can_restart_on_its_port_right_after_it_stopped(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    first = anf_service.Service(workspace)
+    first.start()
+    try:
+        port = first.port
+        assert call(first, "GET", "/api/v1/capabilities").status == "200"   # a connection the server closed
+    finally:
+        first.close()
+    second = anf_service.Service(workspace, port=port)   # no wait between stop and restart
+    second.start()
+    try:
+        assert second.port == port and call(second, "GET", "/api/v1/capabilities").status == "200"
+    finally:
+        second.close()
+
+
 def test_the_logs_name_the_job_but_not_its_declaration(http_service, caplog):
     caplog.set_level(logging.INFO, logger="anf.service")
     service, _ = http_service()
@@ -916,7 +934,9 @@ def test_the_installed_command_starts_serves_and_stops(tmp_path):
     watchdog.start()
     try:
         ready = json.loads(process.stdout.readline())
-        assert set(ready) == {"address", "token_file", "pid"} and ready["pid"] == process.pid
+        assert set(ready) == {"address", "token_file", "pid"} and type(ready["pid"]) is int
+        if os.name != "nt":   # a Windows console-script launcher starts the interpreter as a child
+            assert ready["pid"] == process.pid
         assert Path(ready["token_file"]) == workspace / _TOKEN
         token = (workspace / _TOKEN).read_text()
         address = ready["address"]

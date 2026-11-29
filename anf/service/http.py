@@ -242,6 +242,10 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class _Server(ThreadingHTTPServer):
+    # The library's address reuse lets a second listener bind a port that is already taken on
+    # Windows, so only POSIX keeps it (measured in CI on 2026-11-29: the second bind succeeded).
+    allow_reuse_address = os.name != "nt"
+
     def __init__(self, service, port):
         super().__init__((_HOST, port), _Handler)
         self.service = service
