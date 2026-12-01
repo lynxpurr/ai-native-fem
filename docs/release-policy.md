@@ -43,9 +43,11 @@ does not establish source rights. See the
 | `anf.dynamics.save_harmonic_result`, `load_harmonic_result`, `save_transient_result`, `load_transient_result` | Versioned harmonic and transient response artifacts with the model fingerprint, DOF labels, array digest and diagnostics; loading rejects a changed digest or input hash. [Forced-response guide](forced-response.md#artifacts) |
 | `anf.stability.solve_preload`, `solve_buckling`, `PreloadResult`, `BucklingResult` | Linearized elastic buckling for schema 1.6 planar trusses and frames. The declared nodal load is the reference preload; the solver returns positive load factors, K-orthonormal modes and eigenpair residuals. Requires the `sparse` extra; Python only, with no result artifact. [Buckling guide](buckling.md) |
 | `anf-mcp --workspace PATH` | Optional local stdio server for capabilities, validation, solves, studies and artifact inspection. [MCP guide](mcp.md) |
+| `anf-service --workspace PATH --port PORT` | Optional loopback HTTP/JSON service for queued static analyses with a per-run bearer token. Ships in the base installation and needs neither the `mcp` nor the `sparse` extra; the CLI and MCP server run without it. [Local service guide](local-service.md) |
 
-The base installation uses NumPy 2.x and includes the Python and CLI
-workflows. The `mcp` extra installs the MCP Python SDK and AnyIO to enable the
+The base installation uses NumPy 2.x and includes the Python, CLI and
+local-service workflows. The local service adds no dependency of its own.
+The `mcp` extra installs the MCP Python SDK and AnyIO to enable the
 stdio server. The `test` extra supplies pytest and build tooling. These
 dependencies and the optional SciPy backend are installed separately. The same
 SciPy extra enables modal, forced-response and buckling analysis. Retain their
@@ -61,11 +63,12 @@ The three required installation jobs build a wheel and sdist from the exact
 Git tree and check their file lists, source and license bytes, package
 metadata, SHA-256 digests and wheel `RECORD`. Each package is installed in
 its own clean environment outside the checkout. The jobs run the installed
-test suite and the beam, plate and parameter-study examples. The suite exercises
-the planar structure declarations, F1–F4 cases, and result inspection
-through the installed Python, CLI and MCP entry points. The jobs exercise the
-MCP extra. The suite first runs without SciPy. Each installation then adds the
-`sparse` extra and runs the complete suite again, covering the sparse backend
+test suite and the beam, plate, parameter-study and local-service examples.
+The suite exercises the planar structure declarations, F1–F4 cases, and
+result inspection through the installed Python, CLI and MCP entry points.
+The jobs exercise the MCP extra. The suite first runs without SciPy. Each
+installation then adds the `sparse` extra and runs the complete suite again,
+covering the sparse backend
 and the modal, forced-response and buckling solvers. The dependency-advisory
 workflow audits the resolved test, MCP and sparse dependencies. After the
 checks pass, each job uploads both

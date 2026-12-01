@@ -117,6 +117,16 @@ freedom against absolute time and marks the first sample at the absolute peak.
 Batch results, frequency response and buckling still require separate artifact
 views.
 
+## Optional local service in 0.1.0a11
+
+`anf-service` serves the static analysis entry point over loopback HTTP/JSON.
+One job runs at a time in an isolated worker process, up to 16 wait, and each
+job ends `succeeded`, `failed` or `cancelled` with a saved artifact or a
+diagnostic. The service needs no extra, binds `127.0.0.1` only and requires a
+per-run bearer token. The CLI and the MCP server run without it. Batch load
+cases, modal, harmonic, transient and buckling analyses, studies and parameter
+grids remain out of its scope.
+
 ## Plate research
 
 The rectangular MITC4 implementation covers hard simply supported edges under

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-native-fem"
-version = "0.1.0a10"
+version = "0.1.0a11"
 description = "Small classical beam, plate and planar structure finite element models"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -20,6 +20,7 @@ sparse = ["scipy>=1.17.1,<1.19"]
 [project.scripts]
 anf = "anf.cli:main"
 anf-mcp = "anf.mcp_server:main"
+anf-service = "anf.service:main"
 
 [project.urls]
 Repository = "https://github.com/lynxpurr/ai-native-fem"
