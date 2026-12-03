@@ -211,6 +211,22 @@ def _inspect_study(directory):
     return summary
 
 
+def _worker_command():
+    """The interpreter and environment that start one worker process.
+
+    A virtual environment's ``python.exe`` on Windows is a launcher that runs the real interpreter
+    as a child; killing the launcher can leave that child running (CPython 3.12 ``PC/launcher.c``
+    assigns the child to the kill-on-close job only after creating it, unchecked). Starting the
+    base executable with ``__PYVENV_LAUNCHER__`` set keeps the worker killable and the virtual
+    environment in effect. The local service starts its worker the same way.
+    """
+    executable, environment = sys.executable, None
+    base = sys._base_executable
+    if sys.platform == "win32" and base != executable and os.path.isfile(base):
+        executable, environment = base, {**os.environ, "__PYVENV_LAUNCHER__": executable}
+    return [executable, "-I", "-m", "anf.mcp_server", "_worker"], environment
+
+
 def _worker(staging):
     request = _decode_json(_read_regular(staging / "request.json", _JSON_LIMIT))
     name, arguments = request["name"], request["arguments"]
@@ -256,9 +272,11 @@ async def _request_worker(workspace, name, arguments, timeout):
         (staging / "request.json").write_bytes(request)
         with anyio.fail_after(timeout):
             with anyio.CancelScope(shield=True):
+                command, environment = _worker_command()
                 process = await anyio.open_process(
-                    [sys.executable, "-I", "-m", "anf.mcp_server", "_worker", str(staging)],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=staging,
+                    [*command, str(staging)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    cwd=staging, env=environment,
                 )
             async with process:
                 try:
