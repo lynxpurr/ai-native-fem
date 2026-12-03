@@ -150,6 +150,17 @@ def test_timed_out_tool_discards_staged_result(tmp_path):
     anyio.run(run)
 
 
+def test_worker_command_starts_the_real_interpreter():
+    command, environment = mcp_server._worker_command()
+    assert command[1:] == ["-I", "-m", "anf.mcp_server", "_worker"]
+    if os.name == "nt" and sys._base_executable != sys.executable:
+        assert command[0] == sys._base_executable
+        assert environment["__PYVENV_LAUNCHER__"] == sys.executable
+    else:
+        assert command[0] == sys.executable
+        assert environment is None
+
+
 def test_large_tool_diagnostic_is_bounded():
     payload, encoded = mcp_server._bounded({"error": {
         "code": "unknown_field", "path": "/" + "😀" * 10000, "message": "Unknown field " + "😀" * 10000,
