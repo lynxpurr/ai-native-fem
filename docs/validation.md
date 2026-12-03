@@ -17,6 +17,16 @@ Element stiffness is checked against the standard closed matrix and two rigid
 motions. For the plate, tests check three rigid modes, positive remaining
 element eigenvalues, load balance, symmetry and homogeneous boundary values.
 
+The free-DOF residual gate of 1e-8 is met by the shipped cantilever beam up to
+124 elements in a local sweep of four length/rigidity combinations with the
+dense and SciPy backends. At larger meshes the relative residual rises just
+above the gate and the first failing size lies between 125 and 136 elements
+depending on the beam and backend. The declared 200-element model limit is a
+size cap, not a verified accuracy range: beyond the gate the solver still
+returns a result and the verification report records the failure instead of
+claiming accuracy. The gate itself is unchanged; the sweep is kept with the
+release evidence.
+
 For a square hard simply supported plate with sides 1 m, E=70 GPa, nu=0.3,
 pressure 1000 Pa and k=5/6, center deflections are:
 
