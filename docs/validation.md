@@ -7,7 +7,7 @@ input normalization, load-scale-independent residuals, numeric range failures
 and rejection of non-finite or unbalanced solutions: 67 cases in total, passing
 in both Linux environments. CI builds distributions and
 runs tests against the installed wheel outside the checkout.
-This record covers the tested prototype and the additions through 0.1.0a11. It
+This record covers the tested prototype and the additions through 0.1.0a12. It
 does not certify another development version of ANF. See [methods](methods.md) for
 equations and restrictions.
 
@@ -212,6 +212,13 @@ separately on Linux Python 3.11 and 3.12 and Windows Python 3.12. For each
 package, the full suite reported 575 passed and 70 skipped before installing
 SciPy and 658 passed and 1 skipped with the `sparse` extra.
 [CI installation logs](https://github.com/lynxpurr/ai-native-fem/actions/runs/46278063004)
+
+At integration commit `c6eb4d5`, CI installed the wheel and source distribution
+separately on Linux Python 3.11 and 3.12 and Windows Python 3.12. For each
+package, the full suite reported 576 passed and 70 skipped before installing
+SciPy and 659 passed and 1 skipped with the `sparse` extra; the additional
+test covers the interpreter choice for MCP workers.
+[CI installation logs](https://github.com/lynxpurr/ai-native-fem/actions/runs/47133982044)
 
 Uniform-pressure rectangles, one-plane cantilever bending, planar truss/frame
 statics, cantilever parameter studies, the documented native mesh projections,

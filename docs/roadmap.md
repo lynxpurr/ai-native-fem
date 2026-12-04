@@ -127,6 +127,15 @@ per-run bearer token. The CLI and the MCP server run without it. Batch load
 cases, modal, harmonic, transient and buckling analyses, studies and parameter
 grids remain out of its scope.
 
+## Maintenance release in 0.1.0a12
+
+0.1.0a12 fixes worker cleanup in the MCP server on Windows: each tool call runs
+in a worker process, and the server now starts the real interpreter so a
+timeout or cancellation ends the worker and removes its staging directory. It
+also records the verified mesh range of the beam model: the 1e-8 free-DOF
+residual gate is met up to 124 elements, and the 200-element limit is a
+model-size cap rather than a verified accuracy range. No API or schema changes.
+
 ## Plate research
 
 The rectangular MITC4 implementation covers hard simply supported edges under
