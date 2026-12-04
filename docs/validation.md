@@ -7,7 +7,7 @@ input normalization, load-scale-independent residuals, numeric range failures
 and rejection of non-finite or unbalanced solutions: 67 cases in total, passing
 in both Linux environments. CI builds distributions and
 runs tests against the installed wheel outside the checkout.
-This record covers the tested prototype and the additions through 0.1.0a11. It
+This record covers the tested prototype and the additions through 0.1.0a12. It
 does not certify another development version of ANF. See [methods](methods.md) for
 equations and restrictions.
 
@@ -16,6 +16,16 @@ integrated differential equation for tip and uniform loads on multiple meshes.
 Element stiffness is checked against the standard closed matrix and two rigid
 motions. For the plate, tests check three rigid modes, positive remaining
 element eigenvalues, load balance, symmetry and homogeneous boundary values.
+
+The free-DOF residual gate of 1e-8 is met by the shipped cantilever beam up to
+124 elements in a local sweep of four length/rigidity combinations with the
+dense and SciPy backends. At larger meshes the relative residual rises just
+above the gate and the first failing size lies between 125 and 136 elements
+depending on the beam and backend. The declared 200-element model limit is a
+size cap, not a verified accuracy range: beyond the gate the solver still
+returns a result and the verification report records the failure instead of
+claiming accuracy. The gate itself is unchanged; the sweep is kept with the
+release evidence.
 
 For a square hard simply supported plate with sides 1 m, E=70 GPa, nu=0.3,
 pressure 1000 Pa and k=5/6, center deflections are:
@@ -202,6 +212,13 @@ separately on Linux Python 3.11 and 3.12 and Windows Python 3.12. For each
 package, the full suite reported 575 passed and 70 skipped before installing
 SciPy and 658 passed and 1 skipped with the `sparse` extra.
 [CI installation logs](https://github.com/lynxpurr/ai-native-fem/actions/runs/46278063004)
+
+At integration commit `c6eb4d5`, CI installed the wheel and source distribution
+separately on Linux Python 3.11 and 3.12 and Windows Python 3.12. For each
+package, the full suite reported 576 passed and 70 skipped before installing
+SciPy and 659 passed and 1 skipped with the `sparse` extra; the additional
+test covers the interpreter choice for MCP workers.
+[CI installation logs](https://github.com/lynxpurr/ai-native-fem/actions/runs/47133982044)
 
 Uniform-pressure rectangles, one-plane cantilever bending, planar truss/frame
 statics, cantilever parameter studies, the documented native mesh projections,
