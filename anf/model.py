@@ -701,3 +701,12 @@ def canonical_dynamics_input_hash(model):
 def canonical_buckling_input_hash(model):
     """Return the SHA-256 for a validated schema 1.6 buckling declaration."""
     return _describe_case(_physical_inputs(validate_buckling_model(model)))[0]
+
+
+def canonical_frame3d_input_hash(model):
+    """Return the SHA-256 for a validated schema 1.7 spatial declaration."""
+    validated = _validate_model(model, ("1.7",))
+    payload = validated.to_dict()
+    del payload["schema_version"]
+    payload["projection"] = "anf.spatial_structure.v1"
+    return _describe_case(payload)[0]
