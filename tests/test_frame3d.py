@@ -10,9 +10,11 @@ import numpy as np
 import pytest
 
 from anf.elements import Frame3D
-from anf.elements.frame3d import (DOF, REFERENCE_TOLERANCE, _assemble, _mesh,
-                                  _nodal_force, _solve_frame3d, frame3d_local,
-                                  frame3d_mass, local_basis, solve_frame3d)
+from anf.elements.frame3d import (DOF, REFERENCE_TOLERANCE, _assemble,
+                                  _assemble_mass, _condense_local, _mesh,
+                                  _nodal_force, _rod_displacement,
+                                  _solve_frame3d, frame3d_local, frame3d_mass,
+                                  local_basis, solve_frame3d)
 from anf.model import (ModelValidationError, canonical_frame3d_input_hash,
                        validate_frame3d_model)
 from anf.sections import Section
@@ -236,9 +238,18 @@ def test_frame_member_rejects_bad_geometry_and_axes():
         Frame3D(LENGTH, E, NU, SECTION_JSON, np.eye(3))
 
 
-def test_local_stiffness_rejects_timoshenko_until_enabled():
+def test_timoshenko_block_degrades_to_euler():
+    slender = frame3d_local(E, G, AREA, IY, IZ, J, 1.0e6, theory="timoshenko")
+    euler = frame3d_local(E, G, AREA, IY, IZ, J, 1.0e6)
+    assert np.max(np.abs(slender - euler)) <= 1e-9 * np.max(np.abs(euler))
+    thick = frame3d_local(E, G, AREA, IY, IZ, J, 1.0, theory="timoshenko")
+    phi_z = 12.0 * E * IZ / ((5.0 / 6.0) * G * AREA)
+    phi_y = 12.0 * E * IY / ((5.0 / 6.0) * G * AREA)
+    assert thick[1, 1] == pytest.approx(12.0 * E * IZ / (1.0 + phi_z))
+    assert thick[2, 2] == pytest.approx(12.0 * E * IY / (1.0 + phi_y))
+    assert np.array_equal(thick, thick.T)
     with pytest.raises(ValueError):
-        frame3d_local(E, G, AREA, IY, IZ, J, LENGTH, theory="timoshenko")
+        frame3d_local(E, G, AREA, IY, IZ, J, LENGTH, theory="spectral")
 
 
 def test_mass_matrix_blocks_and_symmetry():
@@ -346,12 +357,20 @@ def test_declaration_rejects_two_dimensional_members():
     error(doc, "unsupported_element", "/model/members/beam/kind")
 
 
-def test_declaration_rejects_unenabled_timoshenko():
+def test_declaration_accepts_timoshenko_and_shear_correction():
     doc = declaration()
     doc["model"]["members"]["beam"]["theory"] = "timoshenko"
-    error(doc, "unsupported_theory", "/model/members/beam/theory")
+    member = validate_frame3d_model(doc).to_dict()["model"]["members"]["beam"]
+    assert member["theory"] == "timoshenko"
+    assert member["shear_correction"] == pytest.approx(5.0 / 6.0)
+    doc["model"]["members"]["beam"]["shear_correction"] = 0.5
+    member = validate_frame3d_model(doc).to_dict()["model"]["members"]["beam"]
+    assert member["shear_correction"] == 0.5
     doc["model"]["members"]["beam"]["theory"] = "spectral"
     error(doc, "unsupported_theory", "/model/members/beam/theory")
+    doc = declaration()
+    doc["model"]["members"]["beam"]["shear_correction"] = 0.5
+    error(doc, "invalid_value", "/model/members/beam/shear_correction")
 
 
 def test_declaration_rejects_unsupported_loads():
@@ -361,12 +380,47 @@ def test_declaration_rejects_unsupported_loads():
         error(doc, "unsupported_load", f"/loads/{key}")
 
 
-def test_declaration_rejects_end_connections_until_enabled():
+def test_declaration_accepts_rotational_end_connections():
     doc = declaration()
     doc["model"]["members"]["beam"]["end_connections"] = {
-        "i": {"rx": {"kind": "release"}}}
+        "i": {"rx": {"kind": "release"}},
+        "j": {"ry": {"kind": "rotational_spring", "stiffness": 1.0e6}},
+    }
+    connections = validate_frame3d_model(doc).to_dict()[
+        "model"]["members"]["beam"]["end_connections"]
+    assert connections["i"]["rx"] == {"kind": "release"}
+    assert connections["j"]["ry"]["stiffness"] == 1.0e6
+
+    for component in ("ux", "tx"):
+        doc = declaration()
+        doc["model"]["members"]["beam"]["end_connections"] = {
+            "i": {component: {"kind": "release"}}}
+        error(doc, "unsupported_connection",
+              f"/model/members/beam/end_connections/i/{component}")
+
+    doc = declaration()
+    doc["model"]["members"]["beam"]["end_connections"] = {
+        "k": {"rx": {"kind": "release"}}}
     error(doc, "unsupported_connection",
-          "/model/members/beam/end_connections")
+          "/model/members/beam/end_connections/k")
+
+    doc = declaration()
+    doc["model"]["members"]["beam"]["end_connections"] = {
+        "i": {"rx": {"kind": "elastic"}}}
+    error(doc, "unsupported_connection",
+          "/model/members/beam/end_connections/i/rx")
+
+    doc = declaration()
+    doc["model"]["members"]["beam"]["end_connections"] = {
+        "i": {"rx": {"kind": "rotational_spring"}}}
+    error(doc, "missing_field",
+          "/model/members/beam/end_connections/i/rx/stiffness")
+
+    doc = declaration()
+    doc["model"]["members"]["beam"]["end_connections"] = {
+        "i": {"rx": {"kind": "rotational_spring", "stiffness": 0}}}
+    error(doc, "invalid_value",
+          "/model/members/beam/end_connections/i/rx/stiffness")
 
 
 def test_declaration_rejects_unknown_support_component():
@@ -466,6 +520,17 @@ def test_mesh_node_limit_counts_generated_nodes():
     error(doc, "size_limit", "/model")
 
 
+def test_example_declarations_solve():
+    directory = ROOT / "examples" / "frame3d"
+    if not directory.exists():
+        pytest.skip("examples ship in the sdist only")
+    for name in ("cantilever", "l-frame"):
+        doc = json.loads((directory / f"{name}.json").read_text())
+        result = solve_document(doc)
+        assert np.all(np.isfinite(result.displacement))
+        assert result.relative_residual <= 1e-8
+
+
 def test_schema_file_and_packaging_inventory():
     schema_path = ROOT / "schemas" / "model-v1.7.json"
     manifest_path = ROOT / "MANIFEST.in"
@@ -481,6 +546,9 @@ def test_schema_file_and_packaging_inventory():
     assert "include schemas/model-v1.7.json" in manifest_path.read_text()
     inventory = json.loads(inventory_path.read_text())
     assert "schemas/model-v1.7.json" in inventory["source_distribution"]
+    for entry in ("docs/frame3d.md", "examples/frame3d/cantilever.json",
+                  "examples/frame3d/l-frame.json"):
+        assert entry in inventory["source_distribution"]
 
 
 def test_validated_spec_is_immutable():
@@ -794,6 +862,7 @@ def test_result_contract_and_context():
     assert np.all(result.reactions[6:] == 0.0)
     assert result.local_axes[0][0] == "m"
     assert result.local_axes[0][2]["fallback"] is False
+    assert result.diagnostics == ()
     assert 0.0 <= result.relative_residual <= 1e-8
     assert 0.0 <= result.backward_error <= 1e-12
 
@@ -828,3 +897,208 @@ def test_free_free_member_reports_mechanism():
     with pytest.raises(StructureSolveError) as excinfo:
         solve_document(doc)
     assert excinfo.value.code == "unstable_or_ill_conditioned"
+
+
+def timoshenko_cantilever(length, elements):
+    return single_member({"root": [0, 0, 0], "tip": [length, 0, 0]},
+                         member("root", "tip", elements=elements,
+                                theory="timoshenko"),
+                         {"root": dict(FIXED)}, {"tip": {"fz": 1000.0}})
+
+
+def test_a7_timoshenko_thick_and_slender():
+    shear = 5.0 / 6.0
+    for length in (1.0, 2.0, 20.0):
+        euler = 1000.0 * length**3 / (3.0 * E * IZ)
+        exact = euler * (1.0 + 3.0 * E * IZ / (shear * G * AREA * length**2))
+        for elements in (1, 2, 4):
+            result = solve_document(timoshenko_cantilever(length, elements))
+            assert abs(result.displacement[8] - exact) / exact <= 1e-9
+            assert result.relative_residual <= 1e-8
+        ratio = exact / euler
+        if length == 20.0:
+            assert abs(ratio - 1.0) <= 1e-3
+        if length == 1.0:
+            assert ratio >= 1.02
+
+
+def torsion_shaft(connection):
+    diameter = 0.1
+    area = math.pi * diameter**2 / 4.0
+    inertia = math.pi * diameter**4 / 64.0
+    torsion = 2.0 * inertia
+    row = member("A", "B", elements=2)
+    row["section"] = {"area": area, "iy": inertia, "iz": inertia,
+                      "j": torsion, "ip": torsion}
+    if connection is not None:
+        row["end_connections"] = {"i": {"rx": connection}}
+    return single_member({"A": [0, 0, 0], "B": [2, 0, 0]}, row,
+                         {"A": dict(FIXED)}, {"B": {"mx": 100.0}}), torsion
+
+
+def test_a9_torsion_spring_and_release():
+    _, torsion = torsion_shaft(None)
+    shaft = G * torsion / 2.0
+    for ratio in (0.1, 1.0, 10.0, 1.0e6):
+        spring = ratio * shaft
+        doc, _ = torsion_shaft({"kind": "rotational_spring",
+                                "stiffness": spring})
+        result = solve_document(doc)
+        expected = 100.0 * (1.0 / spring + 1.0 / shaft)
+        assert abs(result.displacement[9] - expected) / expected <= 1e-9
+        rod = float(result.member_end_rotations[0, 0, 0])
+        node = float(result.displacement[3])
+        moment = spring * (node - rod)
+        assert abs(moment) == pytest.approx(100.0, rel=1e-9)
+        assert abs(result.member_end_actions[0, 0, 3]) == pytest.approx(
+            100.0, rel=1e-9)
+        assert result.diagnostics == ()
+    doc, _ = torsion_shaft({"kind": "release"})
+    with pytest.raises(StructureSolveError) as excinfo:
+        solve_document(doc)
+    assert excinfo.value.code == "unstable_or_ill_conditioned"
+
+
+def test_bending_spring_at_fixed_end():
+    spring = 1.0e8
+    doc = cantilever(4, loads={"tip": {"fz": 700.0}})
+    doc["model"]["members"]["m"]["end_connections"] = {
+        "i": {"rz": {"kind": "rotational_spring", "stiffness": spring}}}
+    result = solve_document(doc)
+    expected = 700.0 * 8.0 / (3.0 * E * IZ) + 700.0 * 4.0 / spring
+    assert abs(result.displacement[8] - expected) / expected <= 1e-9
+    rod = float(result.member_end_rotations[0, 0, 2])
+    node = float(result.displacement[5])
+    assert abs(spring * (node - rod)) == pytest.approx(1400.0, rel=1e-9)
+    assert abs(result.member_end_actions[0, 0, 5]) == pytest.approx(
+        1400.0, rel=1e-9)
+    assert result.diagnostics == ()
+
+
+def test_release_at_shared_node_keeps_moment_balance():
+    doc = declaration()
+    doc["model"] = {
+        "nodes": {"A": [0, 0, 0], "B": [1, 0, 0], "C": [2, 0, 0]},
+        "members": {
+            "m1": member("A", "B", elements=4,
+                         end_connections={"j": {"rz": {"kind": "release"}}}),
+            "m2": member("B", "C", elements=4),
+        },
+        "supports": {"A": {"ux": 0, "uy": 0, "uz": 0, "rx": 0},
+                     "B": {"uz": 0},
+                     "C": {"uy": 0, "uz": 0}},
+    }
+    doc["loads"] = {"nodal": {"B": {"fz": -1000.0}}}
+    result = solve_document(doc)
+    assert result.diagnostics == ("released_dof:m1:j:rz",)
+    assert abs(result.member_end_actions[0, 1, 5]) <= 1e-8 * 1000.0
+    assert abs(result.member_end_actions[1, 0, 5]) <= 1e-8 * 1000.0
+    assert result.relative_residual <= 1e-8
+
+
+def torsion_frequency(section, elements):
+    scipy_linalg = pytest.importorskip("scipy.linalg")
+    row = member("A", "B", elements=elements)
+    row["section"] = dict(section)
+    row["density"] = 7850.0
+    doc = single_member({"A": [0, 0, 0], "B": [1, 0, 0]}, row,
+                        {"A": dict(FIXED)}, {})
+    spec = validate_frame3d_model(doc)
+    mesh, axes = _mesh(spec)
+    stiffness = _assemble(spec, mesh, axes)
+    mass = _assemble_mass(spec, mesh, axes)
+    free = [6 * index + 3 for index in range(1, len(mesh.coordinates))]
+    values = scipy_linalg.eigh(stiffness[np.ix_(free, free)],
+                               mass[np.ix_(free, free)], eigvals_only=True)
+    return math.sqrt(float(values[0])) / (2.0 * math.pi)
+
+
+def test_a8_torsion_frequency_and_j_ip_separation():
+    diameter = 0.1
+    circle = {"area": math.pi * diameter**2 / 4.0,
+              "iy": math.pi * diameter**4 / 64.0,
+              "iz": math.pi * diameter**4 / 64.0,
+              "j": math.pi * diameter**4 / 32.0,
+              "ip": math.pi * diameter**4 / 32.0}
+    exact = math.sqrt(G * circle["j"] / (7850.0 * circle["ip"])) / 4.0
+    circle_errors = []
+    for elements in (1, 2, 4, 8, 16):
+        error = abs(torsion_frequency(circle, elements) - exact) / exact
+        circle_errors.append(error)
+    assert circle_errors == sorted(circle_errors, reverse=True)
+    assert circle_errors[-1] <= 1e-3
+
+    rectangle = {"area": AREA, "iy": IY, "iz": IZ, "j": J, "ip": IP}
+    expected = math.sqrt(G * J / (7850.0 * IP)) / 4.0
+    assert expected == pytest.approx(594.499530, rel=1e-9)
+    assert abs(torsion_frequency(rectangle, 8) - expected) / expected == pytest.approx(
+        1.607e-3, rel=1e-2)
+    assert abs(torsion_frequency(rectangle, 16) - expected) / expected <= 1e-3
+
+    stiffness = frame3d_local(E, G, AREA, IY, IZ, J, 1.0)
+    stiffness_j = frame3d_local(E, G, AREA, IY, IZ, 1.1 * J, 1.0)
+    mass = frame3d_mass(7850.0, AREA, 1.0, IP)
+    mass_ip = frame3d_mass(7850.0, AREA, 1.0, 1.1 * IP)
+    assert (np.linalg.norm(stiffness_j - stiffness)
+            / np.linalg.norm(stiffness)) == pytest.approx(8.796e-5, rel=1e-2)
+    assert (np.linalg.norm(mass_ip - mass)
+            / np.linalg.norm(mass)) == pytest.approx(2.282e-4, rel=1e-2)
+    assert "polar" not in inspect.signature(frame3d_local).parameters
+    assert "torsion" not in inspect.signature(frame3d_mass).parameters
+
+
+def test_a11_schur_condensation_algebra():
+    rng = np.random.default_rng(20261204)
+    basis = rng.normal(size=(12, 12))
+    stiffness = basis @ basis.T + 12.0 * np.eye(12)
+    cases = (("spring", (3, 5, 9), (2.0e6, 5.0e6, 1.0e6), True),
+             ("release", (3, 5, 9), (0.0, 0.0, 0.0), False),
+             ("rigid", (), (), False))
+    for name, connected, springs, use_node_load in cases:
+        connected = tuple(sorted(connected))
+        springs = tuple(springs)
+        member_force = rng.normal(size=12)
+        node_force = (rng.normal(size=len(connected)) if use_node_load
+                      else np.zeros(len(connected)))
+        matrix, force = _condense_local(stiffness, connected, springs,
+                                        member_force, node_force)
+        if not connected:
+            assert np.array_equal(matrix, stiffness)
+            assert np.array_equal(force, member_force)
+            continue
+        rigid = [index for index in range(12) if index not in connected]
+        order = rigid + list(connected)
+        spring = np.diag(springs)
+        size = 12 + len(connected)
+        augmented = np.zeros((size, size))
+        augmented[:12, :12] = stiffness
+        for index, dof in enumerate(connected):
+            value = springs[index]
+            augmented[dof, dof] += value
+            augmented[12 + index, 12 + index] += value
+            augmented[dof, 12 + index] -= value
+            augmented[12 + index, dof] -= value
+        retained = rigid + [12 + index for index in range(len(connected))]
+        direct = augmented[np.ix_(retained, retained)] - (
+            augmented[np.ix_(retained, list(connected))]
+            @ np.linalg.solve(augmented[np.ix_(list(connected), list(connected))],
+                              augmented[np.ix_(list(connected), retained)]))
+        assert (np.linalg.norm(matrix[np.ix_(order, order)] - direct)
+                / np.linalg.norm(direct)) <= 1e-12
+        assert (np.linalg.norm(matrix - matrix.T)
+                / np.linalg.norm(matrix)) <= 1e-12
+        assert np.linalg.matrix_rank(matrix) == (9 if name == "release" else 12)
+        if name == "release":
+            continue
+        solution = np.linalg.solve(augmented,
+                                   np.concatenate((member_force, node_force)))
+        condensed = np.linalg.solve(matrix, force)
+        assert (np.linalg.norm(condensed[order] - solution[retained])
+                / np.linalg.norm(solution[retained])) <= 1e-9
+        node_local = np.zeros(12)
+        node_local[rigid] = solution[retained][:len(rigid)]
+        node_local[list(connected)] = solution[retained][len(rigid):]
+        rod, _, _ = _rod_displacement(stiffness, connected, springs, node_local,
+                                      member_force)
+        assert (np.linalg.norm(rod[list(connected)] - solution[list(connected)])
+                / np.linalg.norm(solution[list(connected)])) <= 1e-9

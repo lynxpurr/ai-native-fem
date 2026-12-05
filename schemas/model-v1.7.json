@@ -320,5 +320,5 @@
     "model",
     "loads"
   ],
-  "description": "Versioned SI inputs for three-dimensional Euler-Bernoulli frame statics with St. Venant torsion. Runtime validation also checks UTF-8 JSON byte limits, duplicate keys, finite floating-point representation, mesh limits (100 nodes, 400 segments, 600 DOFs), nodal-only loads, rotational end connections only, and rejects Timoshenko until its implementation stage."
+  "description": "Versioned SI inputs for three-dimensional Euler-Bernoulli or exact-interpolated Timoshenko frame statics with St. Venant torsion. Runtime validation also checks UTF-8 JSON byte limits, duplicate keys, finite floating-point representation, mesh limits (100 nodes, 400 segments, 600 DOFs), nodal-only loads, and rotational rx/ry/rz releases or springs; shear_correction is accepted only with theory timoshenko."
 }

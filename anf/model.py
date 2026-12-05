@@ -319,6 +319,47 @@ def _frame3d_reference(value, path):
     return reference
 
 
+def _frame3d_connections(value, path):
+    if not isinstance(value, Mapping):
+        raise ModelValidationError(path, "invalid_type", "expected an object")
+    normalized = {}
+    for end, rows in value.items():
+        end_path = _pointer(path, end)
+        if end not in ("i", "j"):
+            raise ModelValidationError(end_path, "unsupported_connection",
+                                       "end connections are allowed only at i or j")
+        if not isinstance(rows, Mapping):
+            raise ModelValidationError(end_path, "invalid_type",
+                                       "expected an object")
+        parsed = {}
+        for component, entry in rows.items():
+            entry_path = _pointer(end_path, component)
+            if component not in ("rx", "ry", "rz"):
+                raise ModelValidationError(
+                    entry_path, "unsupported_connection",
+                    "only rotational rx/ry/rz connections are supported")
+            if not isinstance(entry, Mapping):
+                raise ModelValidationError(entry_path, "invalid_type",
+                                           "expected an object")
+            kind = entry.get("kind")
+            if kind == "release":
+                _fields(entry, entry_path, ("kind",))
+                parsed[component] = {"kind": "release"}
+            elif kind == "rotational_spring":
+                row = _fields(entry, entry_path, ("kind", "stiffness"))
+                parsed[component] = {
+                    "kind": "rotational_spring",
+                    "stiffness": _positive(row["stiffness"],
+                                           _pointer(entry_path, "stiffness"))}
+            else:
+                raise ModelValidationError(
+                    entry_path, "unsupported_connection",
+                    "expected release or rotational_spring")
+        if parsed:
+            normalized[end] = parsed
+    return normalized
+
+
 def _frame3d(parameters, loads):
     from .structures import _continuous, _known, _named
 
@@ -383,34 +424,31 @@ def _frame3d(parameters, loads):
                           _SPATIAL_MEMBER_ELEMENTS)
         theory = _choice(row["theory"], f"{path}/theory", ("euler", "timoshenko"),
                          "unsupported_theory")
+        shear_correction = None
         if theory == "timoshenko":
+            shear_correction = (5.0 / 6.0 if row["shear_correction"] is None
+                                else _positive(row["shear_correction"],
+                                               f"{path}/shear_correction"))
+        elif row["shear_correction"] is not None:
             raise ModelValidationError(
-                f"{path}/theory", "unsupported_theory",
-                "Timoshenko is not enabled in this implementation stage")
-        if row["shear_correction"] is not None:
-            if theory != "timoshenko":
-                raise ModelValidationError(
-                    f"{path}/shear_correction", "invalid_value",
-                    "shear_correction is only valid with theory timoshenko")
-            _positive(row["shear_correction"], f"{path}/shear_correction")
+                f"{path}/shear_correction", "invalid_value",
+                "shear_correction is only valid with theory timoshenko")
         reference = _frame3d_reference(row["reference_vector"],
                                        f"{path}/reference_vector")
         density = (None if row["density"] is None else
                    _positive(row["density"], f"{path}/density"))
-        connections = row["end_connections"]
-        if not isinstance(connections, Mapping):
-            raise ModelValidationError(f"{path}/end_connections", "invalid_type",
-                                       "expected an object")
-        if connections:
-            raise ModelValidationError(
-                f"{path}/end_connections", "unsupported_connection",
-                "end connections are not enabled in this implementation stage")
+        connections = _frame3d_connections(row["end_connections"],
+                                           f"{path}/end_connections")
         member = {"kind": kind, "i": i, "j": j, "elements": elements,
                   "young_modulus": young_modulus, "poisson_ratio": poisson_ratio,
                   "section": section, "theory": theory,
                   "reference_vector": reference}
+        if shear_correction is not None:
+            member["shear_correction"] = shear_correction
         if density is not None:
             member["density"] = density
+        if connections:
+            member["end_connections"] = connections
         members[name] = member
     for name in nodes:
         if name not in connected:
