@@ -120,11 +120,29 @@ Modal analysis is available through Python only. It requires the `sparse` extra
 cap keeps the dense eigensolver practical, and no sparse modal path or plate
 mass matrix is included. See the [modal guide](modal.md).
 
+## Spatial frame
+
+A two-node spatial member carries global `[ux, uy, uz, rx, ry, rz]` at each
+node. `ex` joins the nodes; `ey` is the reference vector projected perpendicular
+to `ex` and `ez = ex × ey`, with local `θz = +dv/dx` and `θy = -dw/dx`. The
+axial `EA/L` and St. Venant `GJ/L` blocks are exact; the two bending planes use
+Euler–Bernoulli blocks by default. `theory: "timoshenko"` uses the exact
+interpolated block with `Φ = 12 EI/(κ G A L²)`, where `κ` comes from
+`shear_correction` (default `5/6`). The torsion constant `j` enters only the
+stiffness and the mass polar moment `ip` only the consistent mass. Rotational
+releases and springs are condensed by a Schur complement on the member-end
+rotation and recovered for the end actions; translational connections are not
+supported. The free-DOF residual gate is the same `1e-8`; the result is in
+memory and has no artifact entry.
+
 ## Restrictions
 
 The plate model is limited to homogeneous isotropic, rectangular and
 small-displacement cases. Planar models are limited to the documented node,
 member, support and load forms, with releases and springs only where declared.
+Spatial frames are limited to the schema 1.7 node, member, section, support,
+nodal-load and rotational-connection forms; distributed loads, offsets,
+warping, 3D dynamics and artifacts are not included.
 Schema 1.2/1.3 batch runs, parameter studies and native mesh import are Python
 interfaces; the CLI and MCP accept single-solve schema 1.0/1.1 declarations.
 Parameter studies cover a schema 1.0 cantilever with a tip force, and native

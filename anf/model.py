@@ -22,6 +22,13 @@ _SI = {"length": "m", "force": "N", "stress": "Pa"}
 _BEAM = "cantilever_bending"
 _PLATE = "rectangular_plate"
 _STRUCTURE = "planar_structure"
+_SPATIAL = "spatial_structure"
+_SPATIAL_DOF = ("ux", "uy", "uz", "rx", "ry", "rz")
+_SPATIAL_FORCES = ("fx", "fy", "fz", "mx", "my", "mz")
+_SPATIAL_NODES = 100
+_SPATIAL_SEGMENTS = 400
+_SPATIAL_DOFS = 600
+_SPATIAL_MEMBER_ELEMENTS = 99
 
 
 class ModelValidationError(ValueError):
@@ -294,6 +301,209 @@ def _plate(parameters, loads):
     return Plate(**parameters), _fields(loads, "/loads", ("pressure",))
 
 
+def _frame3d_section(value, path):
+    row = _fields(value, path, ("area", "iy", "iz", "j", "ip"))
+    return {name: _positive(row[name], _pointer(path, name))
+            for name in ("area", "iy", "iz", "j", "ip")}
+
+
+def _frame3d_reference(value, path):
+    if not isinstance(value, (list, tuple)) or len(value) != 3:
+        raise ModelValidationError(path, "invalid_type",
+                                   "expected a three-component reference vector")
+    reference = [_number(item, _pointer(path, index))
+                 for index, item in enumerate(value)]
+    if not any(reference):
+        raise ModelValidationError(path, "invalid_value",
+                                   "reference vector must be nonzero")
+    return reference
+
+
+def _frame3d_connections(value, path):
+    if not isinstance(value, Mapping):
+        raise ModelValidationError(path, "invalid_type", "expected an object")
+    normalized = {}
+    for end, rows in value.items():
+        end_path = _pointer(path, end)
+        if end not in ("i", "j"):
+            raise ModelValidationError(end_path, "unsupported_connection",
+                                       "end connections are allowed only at i or j")
+        if not isinstance(rows, Mapping):
+            raise ModelValidationError(end_path, "invalid_type",
+                                       "expected an object")
+        parsed = {}
+        for component, entry in rows.items():
+            entry_path = _pointer(end_path, component)
+            if component not in ("rx", "ry", "rz"):
+                raise ModelValidationError(
+                    entry_path, "unsupported_connection",
+                    "only rotational rx/ry/rz connections are supported")
+            if not isinstance(entry, Mapping):
+                raise ModelValidationError(entry_path, "invalid_type",
+                                           "expected an object")
+            kind = entry.get("kind")
+            if kind == "release":
+                _fields(entry, entry_path, ("kind",))
+                parsed[component] = {"kind": "release"}
+            elif kind == "rotational_spring":
+                row = _fields(entry, entry_path, ("kind", "stiffness"))
+                parsed[component] = {
+                    "kind": "rotational_spring",
+                    "stiffness": _positive(row["stiffness"],
+                                           _pointer(entry_path, "stiffness"))}
+            else:
+                raise ModelValidationError(
+                    entry_path, "unsupported_connection",
+                    "expected release or rotational_spring")
+        if parsed:
+            normalized[end] = parsed
+    return normalized
+
+
+def _frame3d(parameters, loads):
+    from .structures import _continuous, _known, _named
+
+    parameters = _fields(parameters, "/model", ("nodes", "members", "supports"))
+    nodes = {}
+    seen = set()
+    for name, value in _named(parameters["nodes"], "/model/nodes", 2, _SPATIAL_NODES):
+        path = f"/model/nodes/{name}"
+        if not isinstance(value, (list, tuple)) or len(value) != 3:
+            raise ModelValidationError(path, "invalid_type",
+                                       "expected coordinates [x, y, z]")
+        point = tuple(_continuous(component, f"{path}/{index}")
+                      for index, component in enumerate(value))
+        if point in seen:
+            raise ModelValidationError(path, "duplicate_node",
+                                       "coordinates duplicate another node")
+        nodes[name] = point
+        seen.add(point)
+
+    members = {}
+    edges = set()
+    connected = set()
+    for name, value in _named(parameters["members"], "/model/members", 1,
+                              _SPATIAL_SEGMENTS):
+        path = f"/model/members/{name}"
+        row = _fields(value, path,
+                      ("kind", "i", "j", "young_modulus", "poisson_ratio", "section"),
+                      {"elements": 1, "theory": "euler",
+                       "reference_vector": [0.0, 0.0, 1.0],
+                       "shear_correction": None, "density": None,
+                       "end_connections": {}})
+        kind = row["kind"]
+        if not isinstance(kind, str):
+            raise ModelValidationError(f"{path}/kind", "invalid_type",
+                                       "expected a string")
+        if kind in ("frame2d", "truss2d"):
+            raise ModelValidationError(f"{path}/kind", "unsupported_member",
+                                       "schema 1.7 accepts frame3d members only")
+        if kind != "frame3d":
+            raise ModelValidationError(f"{path}/kind", "unsupported_element",
+                                       "expected frame3d")
+        i, j = (_known(row[end], nodes, f"{path}/{end}", "node")
+                for end in ("i", "j"))
+        if i == j:
+            raise ModelValidationError(f"{path}/j", "zero_length",
+                                       "endpoints must be distinct")
+        edge = frozenset((i, j))
+        if edge in edges:
+            raise ModelValidationError(path, "duplicate_member",
+                                       "endpoints duplicate another member")
+        edges.add(edge)
+        connected.update(edge)
+
+        young_modulus = _positive(row["young_modulus"],
+                                  f"{path}/young_modulus")
+        poisson_ratio = _number(row["poisson_ratio"], f"{path}/poisson_ratio")
+        if not 0.0 <= poisson_ratio < 0.5:
+            raise ModelValidationError(f"{path}/poisson_ratio", "invalid_value",
+                                       "expected 0 <= poisson_ratio < 0.5")
+        section = _frame3d_section(row["section"], f"{path}/section")
+        elements = _count(row["elements"], f"{path}/elements", 1,
+                          _SPATIAL_MEMBER_ELEMENTS)
+        theory = _choice(row["theory"], f"{path}/theory", ("euler", "timoshenko"),
+                         "unsupported_theory")
+        shear_correction = None
+        if theory == "timoshenko":
+            shear_correction = (5.0 / 6.0 if row["shear_correction"] is None
+                                else _positive(row["shear_correction"],
+                                               f"{path}/shear_correction"))
+        elif row["shear_correction"] is not None:
+            raise ModelValidationError(
+                f"{path}/shear_correction", "invalid_value",
+                "shear_correction is only valid with theory timoshenko")
+        reference = _frame3d_reference(row["reference_vector"],
+                                       f"{path}/reference_vector")
+        density = (None if row["density"] is None else
+                   _positive(row["density"], f"{path}/density"))
+        connections = _frame3d_connections(row["end_connections"],
+                                           f"{path}/end_connections")
+        member = {"kind": kind, "i": i, "j": j, "elements": elements,
+                  "young_modulus": young_modulus, "poisson_ratio": poisson_ratio,
+                  "section": section, "theory": theory,
+                  "reference_vector": reference}
+        if shear_correction is not None:
+            member["shear_correction"] = shear_correction
+        if density is not None:
+            member["density"] = density
+        if connections:
+            member["end_connections"] = connections
+        members[name] = member
+    for name in nodes:
+        if name not in connected:
+            raise ModelValidationError(f"/model/nodes/{name}", "isolated_node",
+                                       "node must belong to a member")
+
+    node_count = len(nodes) + sum(member["elements"] - 1
+                                  for member in members.values())
+    segment_count = sum(member["elements"] for member in members.values())
+    dof_count = len(_SPATIAL_DOF) * node_count
+    if (node_count > _SPATIAL_NODES or segment_count > _SPATIAL_SEGMENTS
+            or dof_count > _SPATIAL_DOFS):
+        raise ModelValidationError(
+            "/model", "size_limit",
+            f"mesh limited to {_SPATIAL_NODES} nodes, {_SPATIAL_SEGMENTS} "
+            f"segments and {_SPATIAL_DOFS} DOFs")
+
+    supports = {}
+    for name, value in _named(parameters["supports"], "/model/supports"):
+        node_path = f"/model/supports/{name}"
+        _known(name, nodes, node_path, "node")
+        for key in value:
+            if key not in _SPATIAL_DOF:
+                raise ModelValidationError(f"{node_path}/{key}",
+                                           "unsupported_constraint",
+                                           "unknown support component")
+        _fields(value, node_path, (), dict.fromkeys(_SPATIAL_DOF))
+        if not value:
+            raise ModelValidationError(node_path, "invalid_value",
+                                       "expected at least one constraint")
+        supports[name] = {key: _continuous(item, f"{node_path}/{key}")
+                          for key, item in value.items()}
+
+    for key in ("uniform_transverse", "member_line", "self_weight"):
+        if isinstance(loads, Mapping) and key in loads:
+            raise ModelValidationError(f"/loads/{key}", "unsupported_load",
+                                       "schema 1.7 accepts nodal loads only")
+    loads = _fields(loads, "/loads", (), {"nodal": {}})
+    nodal = {}
+    for name, value in _named(loads["nodal"], "/loads/nodal"):
+        node_path = f"/loads/nodal/{name}"
+        _known(name, nodes, node_path, "node")
+        _fields(value, node_path, (), dict.fromkeys(_SPATIAL_FORCES))
+        row = {}
+        for key, item in value.items():
+            number = _continuous(item, f"{node_path}/{key}")
+            if number:
+                row[key] = number
+        if row:
+            nodal[name] = row
+
+    model = {"nodes": nodes, "members": members, "supports": supports}
+    return model, {"nodal": nodal}, None
+
+
 def _freeze(value):
     if isinstance(value, dict):
         return MappingProxyType({key: _freeze(item) for key, item in value.items()})
@@ -387,6 +597,8 @@ class ModelSpec:
         version = _choice(doc["schema_version"], "/schema_version", _versions,
                           "unsupported_schema")
         kinds = (_BEAM, _PLATE) if version == "1.0" else (_STRUCTURE,)
+        if version == "1.7":
+            kinds = (_SPATIAL,)
         kind = _choice(doc["problem_type"], "/problem_type", kinds, "unsupported_problem")
         units = _fields(doc["units"], "/units", _SI)
         for name, expected in _SI.items():
@@ -409,7 +621,9 @@ class ModelSpec:
             _choice(analysis["type"], "/analysis/type", ("static",), "unsupported_analysis")
             analysis_type, modes = "static", None
         mesh = None
-        if kind == _STRUCTURE:
+        if kind == _SPATIAL:
+            model, loads, mesh = _frame3d(doc["model"], doc["loads"])
+        elif kind == _STRUCTURE:
             from .structures import _structure
 
             options = (None if dynamics is None else
@@ -454,7 +668,8 @@ class ModelSpec:
                         **({"modes": self.modes} if self.modes is not None else {})}
         return {
             "schema_version": self.schema_version, "problem_type": self.problem_type, "units": dict(_SI),
-            "model": _plain(self.model) if self.mesh is not None else asdict(self.model),
+            "model": (asdict(self.model) if isinstance(self.model, (Beam, Plate))
+                      else _plain(self.model)),
             "loads": _plain(self.loads),
             "analysis": analysis,
         }
@@ -483,6 +698,11 @@ def validate_dynamics_model(doc):
 def validate_buckling_model(doc):
     """Validate a schema 1.6 linear-buckling declaration."""
     return _validate_model(doc, ("1.6",))
+
+
+def validate_frame3d_model(doc):
+    """Validate a schema 1.7 spatial-structure declaration without solving."""
+    return _validate_model(doc, ("1.7",))
 
 
 def _validate_model(doc, versions):
@@ -519,3 +739,12 @@ def canonical_dynamics_input_hash(model):
 def canonical_buckling_input_hash(model):
     """Return the SHA-256 for a validated schema 1.6 buckling declaration."""
     return _describe_case(_physical_inputs(validate_buckling_model(model)))[0]
+
+
+def canonical_frame3d_input_hash(model):
+    """Return the SHA-256 for a validated schema 1.7 spatial declaration."""
+    validated = _validate_model(model, ("1.7",))
+    payload = validated.to_dict()
+    del payload["schema_version"]
+    payload["projection"] = "anf.spatial_structure.v1"
+    return _describe_case(payload)[0]

@@ -102,6 +102,10 @@ Plate grids use `[y, x]` indexing. The `beta` components follow the shear
 convention `grad(w) - beta`. Reaction moments follow the associated generalized
 DOFs. See the [method notes](methods.md) for signs and boundary conventions.
 
+Schema 1.7 adds `spatial_structure` declarations with `frame3d` members; use
+`anf.model.validate_frame3d_model` and `anf.elements.frame3d.solve_frame3d`.
+The result is returned in memory and is not an artifact.
+
 The reader checks model-derived array names, shapes, units and positions,
 then compares member lengths and NPY headers before loading numeric data.
 Arrays use C-order little-endian float64 in NPY 1.0 members of a single-volume
