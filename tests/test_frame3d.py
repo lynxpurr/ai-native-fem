@@ -10,10 +10,13 @@ import numpy as np
 import pytest
 
 from anf.elements import Frame3D
-from anf.elements.frame3d import (DOF, REFERENCE_TOLERANCE, frame3d_local,
-                                  frame3d_mass, local_basis)
-from anf.model import ModelValidationError, validate_frame3d_model
+from anf.elements.frame3d import (DOF, REFERENCE_TOLERANCE, _assemble, _mesh,
+                                  _nodal_force, _solve_frame3d, frame3d_local,
+                                  frame3d_mass, local_basis, solve_frame3d)
+from anf.model import (ModelValidationError, canonical_frame3d_input_hash,
+                       validate_frame3d_model)
 from anf.sections import Section
+from anf.structures import StructureSolveError
 
 ROOT = Path(__file__).resolve().parents[1]
 E = 210_000_000_000.0
@@ -490,3 +493,338 @@ def test_validated_spec_is_immutable():
 def test_doflabel_order_is_the_element_order():
     assert DOF == ("ux", "uy", "uz", "rx", "ry", "rz")
     assert REFERENCE_TOLERANCE == 1e-8
+
+
+FIXED = dict.fromkeys(DOF, 0.0)
+
+
+def single_member(nodes, member_row, supports, loads):
+    doc = declaration()
+    doc["model"] = {"nodes": nodes, "members": {"m": member_row},
+                    "supports": supports}
+    doc["loads"] = {"nodal": loads}
+    return doc
+
+
+def solve_document(doc):
+    return solve_frame3d(validate_frame3d_model(doc))
+
+
+def cantilever(elements=4, *, length=2.0, loads=None, reverse=False):
+    i, j = ("tip", "root") if reverse else ("root", "tip")
+    return single_member({"root": [0, 0, 0], "tip": [length, 0, 0]},
+                         member(i, j, elements=elements),
+                         {"root": dict(FIXED)}, loads or {})
+
+
+def test_a1_cantilever_closed_form():
+    loads = {"fx": 1000.0, "fy": 500.0, "fz": 700.0, "mx": 100.0}
+    expected = (1000 * 2 / (E * AREA), 500 * 8 / (3 * E * IY),
+                700 * 8 / (3 * E * IZ), 100 * 2 / (G * J))
+    for elements in (1, 2, 4, 8):
+        result = solve_document(cantilever(elements, loads={"tip": loads}))
+        tip = result.displacement[6:12]
+        actual = (tip[0], tip[1], tip[2], tip[3])
+        error = max(abs(value - reference) / abs(reference)
+                    for value, reference in zip(actual, expected, strict=True))
+        assert error <= 1e-9
+        assert result.relative_residual <= 1e-8
+
+
+def test_a1_99_elements_stays_inside_the_gate():
+    result = solve_document(cantilever(99, loads={"tip": {"fz": 700.0}}))
+    expected = 700 * 8 / (3 * E * IZ)
+    assert abs(result.displacement[8] - expected) / expected <= 1e-8
+    assert result.relative_residual <= 1e-8
+    assert result.backward_error <= 1e-12
+
+
+def test_a2_superposition():
+    parts = ({"fx": 1000.0}, {"fy": 500.0}, {"fz": 700.0}, {"mx": 100.0})
+    combined = {"fx": 1000.0, "fy": 500.0, "fz": 700.0, "mx": 100.0}
+    full = solve_document(cantilever(4, loads={"tip": combined}))
+    total = np.zeros(6)
+    for part in parts:
+        total += solve_document(
+            cantilever(4, loads={"tip": dict(part)})).displacement[6:12]
+    scale = float(np.linalg.norm(full.displacement, np.inf))
+    assert float(np.max(np.abs(full.displacement[6:12] - total))) <= 1e-12 * scale
+
+
+def test_a2_axis_reversal():
+    forward = solve_document(cantilever(4, loads={"tip": {"fz": 700.0}}))
+    backward = solve_document(
+        cantilever(4, loads={"tip": {"fz": 700.0}}, reverse=True))
+    difference = np.max(np.abs(forward.displacement[6:12]
+                               - backward.displacement[6:12]))
+    assert float(difference) <= 1e-15
+
+
+def test_a2_rigid_body_and_six_zero_modes():
+    doc = cantilever(4)
+    doc["model"]["supports"] = {}
+    spec = validate_frame3d_model(doc)
+    mesh, axes = _mesh(spec)
+    stiffness = _assemble(spec, mesh, axes)
+    values = np.linalg.eigvalsh(stiffness)
+    assert int(np.sum(values <= 1e-9 * values[-1])) == 6
+    assert float(np.max(np.abs(values[:6])) / values[-1]) <= 1e-9
+    omega = 1e-3 * np.array([1.0, 2.0, 3.0]) / math.sqrt(14.0)
+    translation = np.array([0.1, -0.2, 0.3])
+    mode = np.zeros(6 * len(mesh.coordinates))
+    for index, coordinate in enumerate(mesh.coordinates):
+        mode[6 * index:6 * index + 3] = translation + np.cross(omega, coordinate)
+        mode[6 * index + 3:6 * index + 6] = omega
+    relative = (np.linalg.norm(stiffness @ mode)
+                / (np.linalg.norm(stiffness) * np.linalg.norm(mode)))
+    assert float(relative) <= 1e-9
+
+
+def test_a4_skew_torsion():
+    axis = np.array([1.0, 2.0, 3.0]) / math.sqrt(14.0)
+    start = np.array([0.3, -0.4, 0.5])
+    end = start + 2.0 * axis
+    torque = 100.0
+    load = {name: float(torque * value)
+            for name, value in zip(("mx", "my", "mz"), axis, strict=True)}
+    nodes = {"A": [float(value) for value in start],
+             "B": [float(value) for value in end]}
+    result = solve_document(single_member(
+        nodes, member("A", "B", elements=4), {"A": dict(FIXED)}, {"B": load}))
+    tip = result.displacement[6:12]
+    expected = torque * 2.0 / (G * J)
+    twist = float(tip[3:6] @ axis)
+    assert abs(twist - expected) / expected <= 1e-9
+    assert float(np.linalg.norm(tip[:3])) <= 1e-12
+    assert float(np.linalg.norm(result.reactions[3:6] + torque * axis)) <= 1e-8 * torque
+
+
+def l_frame(elements):
+    doc = declaration()
+    doc["model"] = {
+        "nodes": {"A": [0, 0, 0], "B": [1.5, 0, 0], "C": [1.5, 1.5, 0]},
+        "members": {"m1": member("A", "B", elements=elements),
+                    "m2": member("B", "C", elements=elements)},
+        "supports": {"A": dict(FIXED)},
+    }
+    doc["loads"] = {"nodal": {"C": {"fz": 1000.0}}}
+    return doc
+
+
+def test_a5_l_frame_coupling():
+    length = 1.5
+    force = 1000.0
+    expected = force * (length**3 / (3 * E * IZ) + length**3 / (3 * E * IZ)
+                        + length * length**2 / (G * J))
+    for elements, threshold in ((1, 1e-9), (2, 1e-9), (4, 1e-9), (49, 1e-8)):
+        doc = l_frame(elements)
+        spec = validate_frame3d_model(doc)
+        result = solve_frame3d(spec)
+        assert abs(result.displacement[14] - expected) / expected <= threshold
+        mesh, axes = _mesh(spec)
+        stiffness = _assemble(spec, mesh, axes)
+        imbalance = stiffness @ result.displacement - _nodal_force(spec, mesh)
+        assert float(np.linalg.norm(imbalance[9:12])) <= 1e-8 * force * length
+        assert result.relative_residual <= 1e-8
+
+
+def skew_beam():
+    axis = np.array([1.0, 2.0, 3.0]) / math.sqrt(14.0)
+    start = np.array([0.1, 0.2, 0.3])
+    end = start + 2.0 * axis
+    doc = declaration()
+    doc["model"] = {
+        "nodes": {"A": [float(value) for value in start],
+                  "B": [float(value) for value in end]},
+        "members": {"m": member("A", "B", elements=8)},
+        "supports": {"A": {"ux": 0, "uy": 0, "uz": 0, "rx": 0},
+                     "B": {"ux": 0, "uy": 0, "uz": 0}},
+    }
+    doc["loads"] = {"nodal": {}}
+    return doc, axis, start
+
+
+def consistent_transverse_force(spec, load):
+    mesh, axes = _mesh(spec)
+    force = np.zeros(mesh.dof_count)
+    for name, _, left, right, length in mesh.segments:
+        transform = np.kron(np.eye(4), np.asarray(axes[name][0]))
+        shear = load * length / 2.0
+        moment = load * length**2 / 12.0
+        local = np.array([0.0, shear, 0.0, 0.0, 0.0, moment,
+                          0.0, shear, 0.0, 0.0, 0.0, -moment])
+        force[list(mesh.node_dofs[left]) + list(mesh.node_dofs[right])] += (
+            transform.T @ local)
+    return force
+
+
+def test_a6_simply_supported_skew_beam():
+    doc, axis, start = skew_beam()
+    spec = validate_frame3d_model(doc)
+    force = consistent_transverse_force(spec, 1000.0)
+    result = _solve_frame3d(spec, nodal_force=force)
+    mesh, _ = _mesh(spec)
+    midpoint = start + axis
+    mid = min(range(len(mesh.coordinates)),
+              key=lambda index: float(np.linalg.norm(
+                  np.asarray(mesh.coordinates[index]) - midpoint)))
+    reference = np.array([0.0, 0.0, 1.0])
+    ey = reference - float(reference @ axis) * axis
+    ey = ey / np.linalg.norm(ey)
+    measured = float(result.displacement[6 * mid:6 * mid + 3] @ ey)
+    exact = 5.0 * 1000.0 * 2.0**4 / (384.0 * E * IZ)
+    assert abs(measured - exact) / exact <= 1e-9
+    assert result.relative_residual <= 1e-8
+
+
+def test_a6_sine_series_reference():
+    exact = 5.0 * 1000.0 * 2.0**4 / (384.0 * E * IZ)
+    errors = []
+    for terms in (1, 3, 5, 11):
+        value = sum(4.0 * 1000.0 * 2.0**4
+                    / (E * IZ * n**5 * math.pi**5) * math.sin(n * math.pi / 2.0)
+                    for n in range(1, terms + 1, 2))
+        errors.append(abs(value - exact) / exact)
+    assert errors == sorted(errors, reverse=True)
+    assert errors[-1] <= 1e-4
+    assert errors[0] == pytest.approx(3.86e-3, rel=1e-2)
+
+
+def residual_model(kind):
+    if kind in ("force", "moment"):
+        nodes = {"A": [0, 0, 0], "B": [20, 0, 0]}
+        members = {"m": member("A", "B", elements=99)}
+        loads = {"B": {"fz": 1000.0} if kind == "force" else {"mz": 1000.0}}
+    else:
+        height = 10.0 if kind == "two_member" else 1.0
+        nodes = {"A": [0, 0, 0], "B": [10, 0, 0], "C": [10, height, 0]}
+        members = {"m1": member("A", "B", elements=49),
+                   "m2": member("B", "C", elements=50)}
+        loads = {"C": {"fz": 1000.0}}
+    doc = declaration()
+    doc["model"] = {"nodes": nodes, "members": members,
+                    "supports": {"A": dict(FIXED)}}
+    doc["loads"] = {"nodal": loads}
+    return doc
+
+
+@pytest.mark.parametrize("kind", ["force", "moment", "two_member"])
+def test_a10_dense_residual_range(kind):
+    result = solve_document(residual_model(kind))
+    assert result.mesh.dof_count == 600
+    assert result.relative_residual <= 1e-8
+    assert result.backward_error <= 1e-12
+
+
+def test_a10_extreme_length_ratio_is_rejected():
+    with pytest.raises(StructureSolveError) as excinfo:
+        solve_document(residual_model("ratio"))
+    assert excinfo.value.code == "unstable_or_ill_conditioned"
+
+
+def test_a10_sparse_backend_remeasures_the_gate():
+    pytest.importorskip("scipy")
+    from anf.backends.scipy import SparseSolve
+
+    spec = validate_frame3d_model(residual_model("two_member"))
+    dense = solve_frame3d(spec)
+    backend = SparseSolve()
+    sparse = _solve_frame3d(spec, sparse=backend)
+    assert backend.metrics["backend"] == "scipy"
+    assert sparse.relative_residual <= 1e-8
+    assert sparse.backward_error <= 1e-12
+    np.testing.assert_allclose(sparse.displacement, dense.displacement,
+                               rtol=1e-8, atol=1e-10)
+
+
+def test_a5_sparse_backend_remeasures_the_thin_margin():
+    pytest.importorskip("scipy")
+    from anf.backends.scipy import SparseSolve
+
+    spec = validate_frame3d_model(l_frame(49))
+    dense = solve_frame3d(spec)
+    backend = SparseSolve()
+    sparse = _solve_frame3d(spec, sparse=backend)
+    assert sparse.relative_residual <= 1e-8
+    assert backend.metrics["stiffness_nnz"] <= backend.metrics["dofs"] ** 2
+    assert abs(sparse.displacement[14] - dense.displacement[14]) <= (
+        1e-8 * abs(dense.displacement[14]))
+
+
+def test_a12_symmetry_and_strain_energy():
+    loads = {"fx": 1000.0, "fy": 500.0, "fz": 700.0, "mx": 100.0}
+    doc = cantilever(4, loads={"tip": loads})
+    spec = validate_frame3d_model(doc)
+    result = solve_frame3d(spec)
+    mesh, axes = _mesh(spec)
+    stiffness = _assemble(spec, mesh, axes)
+    assert np.array_equal(stiffness, stiffness.T)
+    work = 0.5 * float(result.displacement @ _nodal_force(spec, mesh))
+    assert result.strain_energy == pytest.approx(0.1448461218548571, rel=1e-12)
+    assert abs(result.strain_energy - work) <= 1e-12 * work
+    assert result.strain_energy > 0
+
+
+def test_a13_prescribed_displacement_and_reactions():
+    doc = single_member({"A": [0, 0, 0], "B": [2, 0, 0]},
+                        member("A", "B", elements=1),
+                        {"A": dict(FIXED), "B": {"ux": 1e-3}}, {})
+    result = solve_document(doc)
+    assert result.reactions[0] == pytest.approx(-2.1e6, rel=1e-12)
+    assert result.reactions[6] == pytest.approx(2.1e6, rel=1e-12)
+    assert result.strain_energy == pytest.approx(1050.0, rel=1e-12)
+    assert np.allclose(result.displacement[7:12], 0.0, atol=1e-15)
+
+
+def test_result_contract_and_context():
+    spec = validate_frame3d_model(cantilever(4, loads={"tip": {"fz": 700.0}}))
+    result = solve_frame3d(spec)
+    assert result.mesh.dof_count == 30
+    assert len(result.mesh.coordinates) == 5
+    assert len(result.mesh.segments) == 4
+    assert result.displacement.shape == (30,)
+    assert result.reactions.shape == (30,)
+    assert result.member_end_actions.shape == (1, 2, 6)
+    assert result.member_end_rotations.shape == (1, 2, 3)
+    assert len(result.dof_labels) == 30
+    assert result.dof_labels[0] == ("input", "root", "ux")
+    assert result.dof_labels[-1] == ("generated", "m", 3, "rz")
+    assert result.input_hash == canonical_frame3d_input_hash(spec)
+    assert set(result.versions) >= {"anf", "python", "numpy", "scipy"}
+    assert np.all(result.reactions[6:] == 0.0)
+    assert result.local_axes[0][0] == "m"
+    assert result.local_axes[0][2]["fallback"] is False
+    assert 0.0 <= result.relative_residual <= 1e-8
+    assert 0.0 <= result.backward_error <= 1e-12
+
+
+def test_input_hash_is_deterministic_and_load_sensitive():
+    first = validate_frame3d_model(cantilever(4, loads={"tip": {"fz": 700.0}}))
+    second = validate_frame3d_model(cantilever(4, loads={"tip": {"fz": 700.0}}))
+    changed = validate_frame3d_model(cantilever(4, loads={"tip": {"fz": 701.0}}))
+    assert canonical_frame3d_input_hash(first) == canonical_frame3d_input_hash(second)
+    assert canonical_frame3d_input_hash(first) != canonical_frame3d_input_hash(changed)
+
+
+def test_vertical_member_reports_axis_fallback():
+    doc = single_member({"root": [0, 0, 0], "tip": [0, 0, 2]},
+                        member("root", "tip", elements=4),
+                        {"root": dict(FIXED)}, {"tip": {"fx": 100.0}})
+    result = solve_document(doc)
+    _, _, diagnostic = result.local_axes[0]
+    assert diagnostic["fallback"] is True
+    assert diagnostic["actual_reference"] == [0.0, 1.0, 0.0]
+    assert np.all(np.isfinite(result.displacement))
+
+
+def test_solve_requires_schema_1_7():
+    with pytest.raises(ValueError):
+        solve_frame3d(object())
+
+
+def test_free_free_member_reports_mechanism():
+    doc = cantilever(1)
+    doc["model"]["supports"] = {}
+    with pytest.raises(StructureSolveError) as excinfo:
+        solve_document(doc)
+    assert excinfo.value.code == "unstable_or_ill_conditioned"

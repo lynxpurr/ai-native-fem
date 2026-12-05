@@ -487,6 +487,8 @@ def _failed(input_hash, scope, record, error):
 def _describe_case(inputs):
     if inputs.get("problem_type") == "planar_structure":
         scope = "planar_structure, linear elastic statics, SI"
+    elif inputs.get("problem_type") == "spatial_structure":
+        scope = "spatial_structure, linear elastic statics, SI"
     else:
         scope = f"{inputs['formulation']}, {inputs['support']}, {inputs['units']}"
     return sha256(_json(inputs).encode("utf-8")).hexdigest(), scope
