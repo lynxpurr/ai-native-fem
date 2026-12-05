@@ -78,6 +78,15 @@ Install `ai-native-fem[sparse]` and pass `{"backend": "scipy"}` as the
 `options` argument to `run_analysis` to select the optional sparse solver. The
 default remains dense. [Sparse guide](docs/sparse.md)
 
+## Solve a three-dimensional frame
+
+Schema 1.7 adds six-DOF spatial frame members with Euler-Bernoulli or
+exact-interpolated Timoshenko bending, St. Venant torsion, rotational end
+releases/springs and an in-memory result. Validate with
+`anf.model.validate_frame3d_model` and solve with
+`anf.elements.frame3d.solve_frame3d`; these entries are Python-only.
+[Frame3D guide](docs/frame3d.md) · [Examples](examples/frame3d)
+
 ## Run a modal analysis
 
 Schema 1.4 adds material density and a modal analysis type. Install the

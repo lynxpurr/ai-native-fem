@@ -1,0 +1,55 @@
+{
+  "schema_version": "1.7",
+  "problem_type": "spatial_structure",
+  "units": {"length": "m", "force": "N", "stress": "Pa"},
+  "model": {
+    "nodes": {
+      "A": [0, 0, 0],
+      "B": [1.5, 0, 0],
+      "C": [1.5, 1.5, 0]
+    },
+    "members": {
+      "column": {
+        "kind": "frame3d",
+        "i": "A",
+        "j": "B",
+        "elements": 8,
+        "young_modulus": 210000000000,
+        "poisson_ratio": 0.3,
+        "section": {
+          "area": 0.02,
+          "iy": 1.6666666666666667e-5,
+          "iz": 6.666666666666667e-5,
+          "j": 4.58e-5,
+          "ip": 8.333333333333333e-5
+        },
+        "theory": "euler",
+        "reference_vector": [0, 0, 1]
+      },
+      "beam": {
+        "kind": "frame3d",
+        "i": "B",
+        "j": "C",
+        "elements": 8,
+        "young_modulus": 210000000000,
+        "poisson_ratio": 0.3,
+        "section": {
+          "area": 0.02,
+          "iy": 1.6666666666666667e-5,
+          "iz": 6.666666666666667e-5,
+          "j": 4.58e-5,
+          "ip": 8.333333333333333e-5
+        },
+        "theory": "euler",
+        "reference_vector": [0, 0, 1]
+      }
+    },
+    "supports": {
+      "A": {"ux": 0, "uy": 0, "uz": 0, "rx": 0, "ry": 0, "rz": 0}
+    }
+  },
+  "loads": {
+    "nodal": {"C": {"fz": 1000}}
+  },
+  "analysis": {"type": "static"}
+}

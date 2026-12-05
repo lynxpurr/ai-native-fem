@@ -87,23 +87,38 @@ def local_basis(start, end, reference=(0.0, 0.0, 1.0),
     return axes, diagnostic
 
 
-def _bending_block(rigidity, length):
-    return rigidity / length**3 * np.array([
+def _bending_block(rigidity, length, shear=None):
+    """4x4 [w, theta] block with theta = +dw/dx.
+
+    ``shear`` is Phi = 12 EI / (kappa G A L^2); None means Euler-Bernoulli.
+    """
+    if shear is None:
+        return rigidity / length**3 * np.array([
+            [12.0, 6.0 * length, -12.0, 6.0 * length],
+            [6.0 * length, 4.0 * length**2, -6.0 * length, 2.0 * length**2],
+            [-12.0, -6.0 * length, 12.0, -6.0 * length],
+            [6.0 * length, 2.0 * length**2, -6.0 * length, 4.0 * length**2],
+        ])
+    denominator = (1.0 + shear) * length**3
+    return rigidity / denominator * np.array([
         [12.0, 6.0 * length, -12.0, 6.0 * length],
-        [6.0 * length, 4.0 * length**2, -6.0 * length, 2.0 * length**2],
+        [6.0 * length, (4.0 + shear) * length**2, -6.0 * length,
+         (2.0 - shear) * length**2],
         [-12.0, -6.0 * length, 12.0, -6.0 * length],
-        [6.0 * length, 2.0 * length**2, -6.0 * length, 4.0 * length**2],
+        [6.0 * length, (2.0 - shear) * length**2, -6.0 * length,
+         (4.0 + shear) * length**2],
     ])
 
 
 @checked_arithmetic
 def frame3d_local(young_modulus, shear_modulus, area, iy, iz, torsion, length, *,
-                  theory="euler"):
+                  theory="euler", shear_correction=5.0 / 6.0):
     """12x12 local stiffness for ``[u, v, w, rx, ry, rz]`` at each end.
 
     ``torsion`` is the St. Venant constant ``J``; the mass polar moment
-    ``ip`` is not accepted here (it belongs to :func:`frame3d_mass`).  This
-    implementation stage enables the Euler-Bernoulli formulation only.
+    ``ip`` is not accepted here (it belongs to :func:`frame3d_mass`).
+    ``theory="timoshenko"`` uses the exact interpolated block with
+    ``Phi = 12 EI / (kappa G A L^2)``; ``shear_correction`` defaults to 5/6.
     """
     young_modulus = positive(young_modulus, "young_modulus")
     shear_modulus = positive(shear_modulus, "shear_modulus")
@@ -112,8 +127,10 @@ def frame3d_local(young_modulus, shear_modulus, area, iy, iz, torsion, length, *
     iz = positive(iz, "iz")
     torsion = positive(torsion, "torsion")
     length = positive(length, "length")
-    if theory != "euler":
-        raise ValueError("unsupported theory; only 'euler' is enabled")
+    if theory not in ("euler", "timoshenko"):
+        raise ValueError("unknown theory")
+    if theory == "timoshenko":
+        shear_correction = positive(shear_correction, "shear_correction")
 
     stiffness = np.zeros((12, 12))
     axial = young_modulus * area / length
@@ -123,8 +140,16 @@ def frame3d_local(young_modulus, shear_modulus, area, iy, iz, torsion, length, *
     stiffness[3, 3] = stiffness[9, 9] = twist
     stiffness[3, 9] = stiffness[9, 3] = -twist
 
-    bend_z = _bending_block(young_modulus * iz, length)
-    bend_y = _SIGN_FLIP @ _bending_block(young_modulus * iy, length) @ _SIGN_FLIP
+    if theory == "euler":
+        phi_z = phi_y = None
+    else:
+        effective_area = shear_correction * area
+        phi_z = 12.0 * young_modulus * iz / (
+            shear_modulus * effective_area * length**2)
+        phi_y = 12.0 * young_modulus * iy / (
+            shear_modulus * effective_area * length**2)
+    bend_z = _bending_block(young_modulus * iz, length, phi_z)
+    bend_y = _SIGN_FLIP @ _bending_block(young_modulus * iy, length, phi_y) @ _SIGN_FLIP
     for block, dofs in ((bend_z, (1, 5, 7, 11)), (bend_y, (2, 4, 8, 10))):
         stiffness[np.ix_(dofs, dofs)] += block
     if not np.isfinite(stiffness).all():
@@ -165,6 +190,88 @@ def frame3d_mass(density, area, length, polar):
     return mass
 
 
+_COMPONENT_LOCAL = {"rx": 3, "ry": 4, "rz": 5}
+
+
+def _connection_set(member, step):
+    """Return local rod-end DOFs and springs active on one segment."""
+    connections = member.get("end_connections", {})
+    indices = []
+    springs = []
+    if step == 0:
+        for name, entry in connections.get("i", {}).items():
+            indices.append(_COMPONENT_LOCAL[name])
+            springs.append(0.0 if entry["kind"] == "release"
+                           else entry["stiffness"])
+    if step == member["elements"] - 1:
+        for name, entry in connections.get("j", {}).items():
+            indices.append(6 + _COMPONENT_LOCAL[name])
+            springs.append(0.0 if entry["kind"] == "release"
+                           else entry["stiffness"])
+    return tuple(indices), tuple(springs)
+
+
+def _condense_local(stiffness, connected, springs, member_force=None,
+                    node_force=None):
+    """Schur-condense rotational end connections out of a 12x12 local matrix.
+
+    ``connected`` lists rod-end local DOFs with a release (spring 0) or a
+    linear spring to the matching node DOF; ``node_force`` has one entry per
+    connected DOF.  The returned matrix and load use the natural local order;
+    with no connections the matrix is returned unchanged.
+    """
+    connected = tuple(sorted(connected))
+    connected_list = list(connected)
+    force = (np.zeros(12) if member_force is None
+             else np.asarray(member_force, dtype=float))
+    if not connected:
+        return np.array(stiffness, dtype=float, copy=True), force.copy()
+    rigid = [index for index in range(12) if index not in connected]
+    spring = np.diag(springs) if len(springs) else np.zeros((0, 0))
+    system = stiffness[np.ix_(connected, connected)] + spring
+    coupling = np.vstack((stiffness[np.ix_(rigid, connected)], -spring))
+    retained = np.zeros((len(rigid) + len(connected),
+                         len(rigid) + len(connected)))
+    retained[:len(rigid), :len(rigid)] = stiffness[np.ix_(rigid, rigid)]
+    retained[len(rigid):, len(rigid):] = spring
+    condensed = retained - coupling @ np.linalg.solve(system, coupling.T)
+    local_force = np.zeros(len(rigid) + len(connected))
+    local_force[:len(rigid)] = force[rigid]
+    if node_force is not None:
+        local_force[len(rigid):] = node_force
+    local_force -= coupling @ np.linalg.solve(system, force[connected_list])
+    natural = np.zeros((12, 12))
+    order = list(rigid) + list(connected)
+    natural[np.ix_(order, order)] = condensed
+    natural_force = np.zeros(12)
+    natural_force[order] = local_force
+    return natural, natural_force
+
+
+def _rod_displacement(stiffness, connected, springs, node_local,
+                      member_force=None):
+    """Recover rod-end local rotations and spring slip after condensation."""
+    connected = tuple(sorted(connected))
+    connected_list = list(connected)
+    if not connected:
+        return (np.asarray(node_local, dtype=float).copy(),
+                np.zeros(0), np.zeros(0))
+    rigid = [index for index in range(12) if index not in connected]
+    spring = np.diag(springs) if len(springs) else np.zeros((0, 0))
+    force = (np.zeros(12) if member_force is None
+             else np.asarray(member_force, dtype=float))
+    system = stiffness[np.ix_(connected, connected)] + spring
+    recovered = np.linalg.solve(
+        system,
+        force[connected_list]
+        - stiffness[np.ix_(connected, rigid)] @ node_local[rigid]
+        + spring @ node_local[connected_list])
+    rod = np.asarray(node_local, dtype=float).copy()
+    rod[connected_list] = recovered
+    slip = node_local[connected_list] - recovered
+    return rod, slip, spring @ slip
+
+
 @dataclass(frozen=True, slots=True)
 class Frame3D:
     """Euler-Bernoulli member with ``[ux, uy, uz, rx, ry, rz]`` at each end.
@@ -179,6 +286,8 @@ class Frame3D:
     poisson_ratio: float
     section: Section
     axes: tuple
+    theory: str = "euler"
+    shear_correction: float = 5.0 / 6.0
 
     def __post_init__(self):
         object.__setattr__(self, "length", positive(self.length, "length"))
@@ -188,6 +297,10 @@ class Frame3D:
         if not math.isfinite(poisson) or not 0.0 <= poisson < 0.5:
             raise ValueError("poisson_ratio must satisfy 0 <= nu < 0.5")
         object.__setattr__(self, "poisson_ratio", poisson)
+        if self.theory not in ("euler", "timoshenko"):
+            raise ValueError("unknown theory")
+        object.__setattr__(self, "shear_correction",
+                           positive(self.shear_correction, "shear_correction"))
         if not isinstance(self.section, Section):
             raise TypeError("section must be a Section")
         axes = np.asarray(self.axes, dtype=float)
@@ -202,13 +315,15 @@ class Frame3D:
 
     @classmethod
     def from_nodes(cls, start, end, *, young_modulus, poisson_ratio, section,
-                   reference=(0.0, 0.0, 1.0)):
+                   reference=(0.0, 0.0, 1.0), theory="euler",
+                   shear_correction=5.0 / 6.0):
         """Build a member and return ``(member, local_axis_diagnostic)``."""
         start, end = _point(start, "start"), _point(end, "end")
         length = float(np.linalg.norm(end - start))
         axes, diagnostic = local_basis(start, end, reference)
         member = cls(length, young_modulus, poisson_ratio, section,
-                     tuple(tuple(float(value) for value in row) for row in axes))
+                     tuple(tuple(float(value) for value in row) for row in axes),
+                     theory, shear_correction)
         return member, diagnostic
 
     @property
@@ -228,7 +343,8 @@ class Frame3D:
         section = self.section
         return frame3d_local(self.young_modulus, self.shear_modulus,
                              section.area, section.iy, section.iz, section.j,
-                             self.length)
+                             self.length, theory=self.theory,
+                             shear_correction=self.shear_correction)
 
     @checked_arithmetic
     def stiffness(self):
@@ -269,6 +385,7 @@ class Frame3DResult:
     member_end_actions: np.ndarray
     member_end_rotations: np.ndarray
     local_axes: tuple
+    diagnostics: tuple
     strain_energy: float
     relative_residual: float
     backward_error: float
@@ -323,18 +440,39 @@ def _mesh(model):
 
 def _element(member, length, axes):
     return Frame3D(length, member["young_modulus"], member["poisson_ratio"],
-                   Section(**member["section"]), axes)
+                   Section(**member["section"]), axes,
+                   member.get("theory", "euler"),
+                   member.get("shear_correction", 5.0 / 6.0))
 
 
 def _assemble(model, mesh, axes, sparse=None):
     assembly = (DenseAssembly(mesh.dof_count) if sparse is None else
                 sparse.assembly(mesh.dof_count, 144 * len(mesh.segments)))
-    for name, _, left, right, length in mesh.segments:
+    for name, step, left, right, length in mesh.segments:
         member = model.model["members"][name]
         element = _element(member, length, axes[name][0])
+        local = element.local_stiffness()
+        connected, springs = _connection_set(member, step)
+        if connected:
+            local, _ = _condense_local(local, connected, springs)
+        transform = np.kron(np.eye(4), np.asarray(axes[name][0]))
         assembly.add((*mesh.node_dofs[left], *mesh.node_dofs[right]),
-                     element.stiffness())
+                     transform.T @ local @ transform)
     return assembly.finish() if sparse is None else sparse.assembled(assembly)
+
+
+def _assemble_mass(model, mesh, axes):
+    """Assemble the consistent mass matrix (requires member densities)."""
+    assembly = DenseAssembly(mesh.dof_count)
+    for name, _, left, right, length in mesh.segments:
+        member = model.model["members"][name]
+        density = member.get("density")
+        if density is None:
+            raise ValueError("member density is required for mass assembly")
+        element = _element(member, length, axes[name][0])
+        assembly.add((*mesh.node_dofs[left], *mesh.node_dofs[right]),
+                     element.mass(density))
+    return assembly.finish()
 
 
 def _nodal_force(model, mesh):
@@ -444,6 +582,13 @@ def _solve_frame3d(model, *, sparse=None, nodal_force=None):
     internal = stiffness @ displacement
     reactions = np.zeros_like(force)
     reactions[fixed] = (internal - force)[fixed]
+    diagnostics = []
+    for name in mesh.member_order:
+        for end, rows in model.model["members"][name].get(
+                "end_connections", {}).items():
+            for component, entry in rows.items():
+                if entry["kind"] == "release":
+                    diagnostics.append(f"released_dof:{name}:{end}:{component}")
     end_actions = np.zeros((len(mesh.member_order), 2, len(DOF)))
     end_rotations = np.zeros((len(mesh.member_order), 2, 3))
     member_index = {name: index for index, name in enumerate(mesh.member_order)}
@@ -451,15 +596,20 @@ def _solve_frame3d(model, *, sparse=None, nodal_force=None):
         member = model.model["members"][name]
         element = _element(member, length, axes[name][0])
         dofs = np.array([*mesh.node_dofs[left], *mesh.node_dofs[right]])
-        local = element.transformation() @ displacement[dofs]
-        actions = (element.local_stiffness() @ local).reshape(2, len(DOF))
+        local_node = element.transformation() @ displacement[dofs]
+        connected, springs = _connection_set(member, step)
+        rod = local_node
+        if connected:
+            rod, _, _ = _rod_displacement(element.local_stiffness(), connected,
+                                          springs, local_node)
+        actions = (element.local_stiffness() @ rod).reshape(2, len(DOF))
         index = member_index[name]
         if step == 0:
             end_actions[index, 0] = actions[0]
-            end_rotations[index, 0] = local[3:6]
+            end_rotations[index, 0] = rod[3:6]
         if step == member["elements"] - 1:
             end_actions[index, 1] = actions[1]
-            end_rotations[index, 1] = local[9:12]
+            end_rotations[index, 1] = rod[9:12]
 
     if sparse is None:
         energy = strain_energy(stiffness, displacement)
@@ -473,6 +623,6 @@ def _solve_frame3d(model, *, sparse=None, nodal_force=None):
     local_axes = tuple((name, axes[name][0], MappingProxyType(axes[name][1]))
                        for name in mesh.member_order)
     return Frame3DResult(mesh, displacement, reactions, end_actions,
-                         end_rotations, local_axes, energy, residual, backward,
-                         _dof_labels(mesh), _versions(),
+                         end_rotations, local_axes, tuple(diagnostics), energy,
+                         residual, backward, _dof_labels(mesh), _versions(),
                          canonical_frame3d_input_hash(model))
