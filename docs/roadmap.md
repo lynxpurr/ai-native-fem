@@ -136,6 +136,15 @@ also records the verified mesh range of the beam model: the 1e-8 free-DOF
 residual gate is met up to 124 elements, and the 200-element limit is a
 model-size cap rather than a verified accuracy range. No API or schema changes.
 
+## Spatial frames in 0.1.0a13
+
+Schema 1.7 adds two-node spatial frame members with six global DOFs per node.
+Euler and exact-interpolated Timoshenko bending are selectable per member,
+St. Venant torsion uses an explicit `j` that is independent of the mass polar
+moment `ip`, and local `rx`/`ry`/`rz` releases or rotational springs are
+condensed at the member ends. The static result stays in memory. Distributed
+loads, offsets, warping, 3D dynamics and artifacts remain out of scope.
+
 ## Plate research
 
 The rectangular MITC4 implementation covers hard simply supported edges under

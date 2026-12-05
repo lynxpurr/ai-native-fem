@@ -7,7 +7,7 @@ input normalization, load-scale-independent residuals, numeric range failures
 and rejection of non-finite or unbalanced solutions: 67 cases in total, passing
 in both Linux environments. CI builds distributions and
 runs tests against the installed wheel outside the checkout.
-This record covers the tested prototype and the additions through 0.1.0a12. It
+This record covers the tested prototype and the additions through 0.1.0a13. It
 does not certify another development version of ANF. See [methods](methods.md) for
 equations and restrictions.
 
@@ -220,9 +220,35 @@ SciPy and 659 passed and 1 skipped with the `sparse` extra; the additional
 test covers the interpreter choice for MCP workers.
 [CI installation logs](https://github.com/lynxpurr/ai-native-fem/actions/runs/47133982044)
 
+## Spatial frames
+
+Schema 1.7 spatial frames are checked by the installed test suite in
+`tests/test_frame3d.py` and the two tag examples. The anchors cover the
+cantilever closed forms, superposition and axis reversal, six rigid modes,
+skew torsion, an L-frame with bending/torsion coupling, a simply supported skew
+beam, Timoshenko thick and slender limits, torsion frequencies with `j != ip`,
+spring/release condensation and the 6-DOF Schur algebra.
+
+At 600 DOF the scaled free-DOF residuals are `3.87e-9` (tip force), `6.08e-9`
+(tip moment) and `6.16e-9` (two members, 49+50 segments), all below the
+unchanged `1e-8` gate; the 10:1 length-ratio model is rejected by the inherited
+stability gate. The sparse backend re-measures `6.96e-9` worst (`1.44x` margin),
+and the 49-element L-frame gives `5.31e-9`. Timoshenko end-load displacements
+reproduce the closed form to machine precision; the circle and `j != ip`
+rectangle 16-element torsion-frequency errors are `4.02e-4`. The 400-segment cap
+cannot bind under the 100-node/600-DOF limit and is kept as a guard.
+
+At integration commit `82483fad`, CI installed the wheel and source distribution
+separately on Linux Python 3.11 and 3.12 and Windows Python 3.12. For each
+package, the full suite reported 661 passed and 74 skipped before installing
+SciPy and 747 passed and 2 skipped with the `sparse` extra.
+[CI installation logs](https://github.com/lynxpurr/ai-native-fem/actions/runs/47502491570)
+
 Uniform-pressure rectangles, one-plane cantilever bending, planar truss/frame
 statics, cantilever parameter studies, the documented native mesh projections,
-schema 1.4 modal analysis, schema 1.5 harmonic and transient forced dynamics and
-schema 1.6 linearized elastic buckling are the tested application families. The tests do not certify
-arbitrary inputs or engineering use. Dense assembly also restricts model size;
-the sparse backend does not remove the declared limits.
+schema 1.4 modal analysis, schema 1.5 harmonic and transient forced dynamics,
+schema 1.6 linearized elastic buckling and schema 1.7 spatial frame statics
+(Euler/Timoshenko, rotational connections) are the tested application families.
+The tests do not certify arbitrary inputs or engineering use. Dense assembly
+also restricts model size; the sparse backend does not remove the declared
+limits.
