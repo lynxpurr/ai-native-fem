@@ -106,6 +106,10 @@ Schema 1.7 adds `spatial_structure` declarations with `frame3d` members; use
 `anf.model.validate_frame3d_model` and `anf.elements.frame3d.solve_frame3d`.
 The result is returned in memory and is not an artifact.
 
+Schema 1.8 adds `flat_plate_field` declarations; use
+`anf.model.validate_flat_field_model` and `anf.fields.solve_flat_field`. The
+result is returned in memory and is not an artifact.
+
 The reader checks model-derived array names, shapes, units and positions,
 then compares member lengths and NPY headers before loading numeric data.
 Arrays use C-order little-endian float64 in NPY 1.0 members of a single-volume

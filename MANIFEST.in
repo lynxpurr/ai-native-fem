@@ -18,3 +18,4 @@ include schemas/model-v1.4.json schemas/modal-results-v1.4.json
 include schemas/model-v1.5.json schemas/harmonic-results-v1.5.json schemas/transient-results-v1.5.json
 include schemas/model-v1.6.json
 include schemas/model-v1.7.json
+include schemas/model-v1.8.json

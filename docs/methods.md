@@ -135,10 +135,29 @@ rotation and recovered for the end actions; translational connections are not
 supported. The free-DOF residual gate is the same `1e-8`; the result is in
 memory and has no artifact entry.
 
+## Membrane and flat composite field
+
+`anf.fields.solve_flat_field` combines a bilinear Q4 plane-stress membrane with
+the plate bending block on one coplanar rectangle, so in-plane stretching and
+transverse bending act on one displacement field. Each node carries the field
+axes `[u, v, w, beta_x, beta_y]` with `gamma = grad(w) - beta`, the same slope
+convention as the plate, and there is no drilling DOF. The membrane uses full
+2x2 Gauss integration and is therefore subject to parasitic shear in in-plane
+bending; that limitation is explicit and no reduced integration or incompatible
+mode is used. The material is isotropic or orthotropic with an optional
+material-axis rotation, `A = t Qbar(theta)` and `D = t^3/12 Qbar(theta)` with
+`B = 0`, and one transverse shear modulus `kappa g_trans t` serves the bending
+block. Membrane forces and plate moments are reported as separate labels. See
+[Flat field kinematics](field-kinematics.md).
+
 ## Restrictions
 
 The plate model is limited to homogeneous isotropic, rectangular and
-small-displacement cases. Planar models are limited to the documented node,
+small-displacement cases. The schema 1.8 flat composite field adds the
+orthotropic plane-stress membrane on the same rectangle, limited to one
+coplanar rectangle, a homogeneous symmetric section, nodal forces, uniform
+pressure and prescribed displacements, with no artifact, CLI or MCP surface.
+Planar models are limited to the documented node,
 member, support and load forms, with releases and springs only where declared.
 Spatial frames are limited to the schema 1.7 node, member, section, support,
 nodal-load and rotational-connection forms; distributed loads, offsets,

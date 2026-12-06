@@ -2,22 +2,24 @@
 
 ANF is a Python research package for linear finite element analysis of
 Euler–Bernoulli cantilevers, rectangular Reissner–Mindlin plates, planar
-trusses and frames, and six-DOF spatial frames, with consistent-mass modal,
-harmonic and transient dynamics and linearized elastic buckling for the planar
-models. The `v0.1.0a13` research prerelease adds the three-dimensional frame
-element: Euler and Timoshenko bending, St. Venant torsion, rotational end
-connections, schema 1.7 and an in-memory static result.
-[GitHub prerelease](https://github.com/lynxpurr/ai-native-fem/releases/tag/v0.1.0a13) ·
-[Release notes](docs/releases/0.1.0a13.md)
+trusses and frames, six-DOF spatial frames and flat composite fields, with
+consistent-mass modal, harmonic and transient dynamics and linearized elastic
+buckling for the planar models. The `v0.1.0a14` research prerelease adds the
+flat composite field: a Q4 plane-stress membrane with an isotropic or
+orthotropic material and a rotated material axis, combined with the plate
+bending block on one coplanar rectangle, schema 1.8 and an in-memory static
+result.
+[GitHub prerelease](https://github.com/lynxpurr/ai-native-fem/releases/tag/v0.1.0a14) ·
+[Release notes](docs/releases/0.1.0a14.md)
 
 ## Install
 
 Create and activate a virtual environment with Python 3.11 or newer.
-Download `ai_native_fem-0.1.0a13-py3-none-any.whl` from the prerelease and
+Download `ai_native_fem-0.1.0a14-py3-none-any.whl` from the prerelease and
 run this command from the directory containing the wheel.
 
 ```sh
-python -m pip install "./ai_native_fem-0.1.0a13-py3-none-any.whl"
+python -m pip install "./ai_native_fem-0.1.0a14-py3-none-any.whl"
 ```
 
 The base installation provides the Python API and the `anf` command. Pip
@@ -38,9 +40,9 @@ print(result.deflection[-1])  # approximately 0.0126984 m
 ### Command line
 
 Get the example inputs from the matching source distribution on the release
-page or the `v0.1.0a13` tag. Run these commands from the directory containing
+page or the `v0.1.0a14` tag. Run these commands from the directory containing
 `examples/`. Choose a fresh output directory each time you solve.
-[Tagged cantilever input](https://github.com/lynxpurr/ai-native-fem/blob/v0.1.0a13/examples/models/cantilever.json)
+[Tagged cantilever input](https://github.com/lynxpurr/ai-native-fem/blob/v0.1.0a14/examples/models/cantilever.json)
 
 ```sh
 anf validate examples/models/cantilever.json --json
@@ -176,7 +178,7 @@ path. [Buckling guide](docs/buckling.md)
 Install the wheel with the `mcp` extra to enable the server.
 
 ```sh
-python -m pip install "./ai_native_fem-0.1.0a13-py3-none-any.whl[mcp]"
+python -m pip install "./ai_native_fem-0.1.0a14-py3-none-any.whl[mcp]"
 ```
 
 Configure your client to launch `anf-mcp --workspace PATH`. Use an existing
@@ -198,6 +200,12 @@ without it, and the service needs no extra.
 - **Plate.** Reissner–Mindlin bending of an axis-aligned rectangle under
   uniform pressure. The default `q4_full` supports clamped and hard simply
   supported edges. Select `mitc4_rectangle` explicitly for hard simple support.
+- **Flat composite field.** Schema 1.8 `flat_plate_field`: a Q4 plane-stress
+  membrane with an isotropic or orthotropic material and a rotated material
+  axis, combined with the plate bending block on one coplanar rectangle under
+  nodal forces, uniform pressure and prescribed displacements. Python only,
+  with an in-memory result and separate membrane-force and plate-moment labels.
+  [Flat field kinematics](docs/field-kinematics.md)
 - **Planar structures.** Linear elastic `truss2d` and Euler–Bernoulli
   `frame2d` members with nodal loads, uniform transverse member loads,
   prescribed supports, reactions and local member-end actions (schema 1.1).

@@ -7,7 +7,7 @@ input normalization, load-scale-independent residuals, numeric range failures
 and rejection of non-finite or unbalanced solutions: 67 cases in total, passing
 in both Linux environments. CI builds distributions and
 runs tests against the installed wheel outside the checkout.
-This record covers the tested prototype and the additions through 0.1.0a13. It
+This record covers the tested prototype and the additions through 0.1.0a14. It
 does not certify another development version of ANF. See [methods](methods.md) for
 equations and restrictions.
 
@@ -220,6 +220,33 @@ SciPy and 659 passed and 1 skipped with the `sparse` extra; the additional
 test covers the interpreter choice for MCP workers.
 [CI installation logs](https://github.com/lynxpurr/ai-native-fem/actions/runs/47133982044)
 
+## Flat composite field
+
+Schema 1.8 `flat_plate_field` combines the Q4 plane-stress membrane with the
+plate bending block on one coplanar rectangle. The tests reproduce the frozen
+design anchors through the public entry: the constant-strain patch interior
+error `6.78e-21 m` with residual `3.02e-17`; the uniaxial closed forms at
+`theta = 0` and `theta = 90`; the rotation invariants including the signed
+`Qbar16` cross-check; exactly six rigid modes for one combined element in both
+formulations; the degeneration against the public `anf.plate.solve_plate` for
+`q4_full` and `mitc4_rectangle`; the superposition and the separated labels;
+the nonzero prescribed-displacement reaction and energy; and the `4x1` to
+`64x16` parasitic-shear convergence from 28.5% to 98.8% of the Timoshenko
+estimate.
+
+At the 1800-DOF cap (19x17 elements, 360 nodes) the dense path reports a
+free-DOF residual of `7.34e-13` and a backward error of `2.01e-18`, and the
+sparse path a residual of `3.86e-13`; the two displacement fields differ by
+`4.7e-18 m`. The dense solve took 7.7 s and the sparse solve 0.05 s on the
+development machine, so the declared size cap is a memory and conditioning
+limit rather than a runtime guarantee.
+
+The generalized bending block matches the public `anf.plate.plate_element` to
+one ulp (`1.1e-16` relative) for both formulations, with a bitwise-identical
+unit-pressure load vector; the solve-level degeneration is the `1e-10` relative
+check above. The fully integrated Q4 membrane remains too stiff in in-plane
+bending, and the result stays `solved_unverified`.
+
 ## Spatial frames
 
 Schema 1.7 spatial frames are checked by the installed test suite in
@@ -247,8 +274,9 @@ SciPy and 747 passed and 2 skipped with the `sparse` extra.
 Uniform-pressure rectangles, one-plane cantilever bending, planar truss/frame
 statics, cantilever parameter studies, the documented native mesh projections,
 schema 1.4 modal analysis, schema 1.5 harmonic and transient forced dynamics,
-schema 1.6 linearized elastic buckling and schema 1.7 spatial frame statics
-(Euler/Timoshenko, rotational connections) are the tested application families.
+schema 1.6 linearized elastic buckling, schema 1.7 spatial frame statics
+(Euler/Timoshenko, rotational connections) and schema 1.8 flat composite field
+statics (membrane plus plate bending) are the tested application families.
 The tests do not certify arbitrary inputs or engineering use. Dense assembly
 also restricts model size; the sparse backend does not remove the declared
 limits.

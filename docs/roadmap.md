@@ -145,6 +145,19 @@ moment `ip`, and local `rx`/`ry`/`rz` releases or rotational springs are
 condensed at the member ends. The static result stays in memory. Distributed
 loads, offsets, warping, 3D dynamics and artifacts remain out of scope.
 
+## Flat composite fields in 0.1.0a14
+
+Schema 1.8 adds one coplanar rectangular composite field: a bilinear Q4
+plane-stress membrane with an isotropic or orthotropic material and a rotated
+material axis, combined with the plate bending block on the same nodes. The
+five field-axis DOFs per node are `[u, v, w, beta_x, beta_y]` with no drilling
+DOF, the membrane uses full 2x2 Gauss integration and keeps its documented
+parasitic-shear limitation, and membrane forces and plate moments stay
+separate labels. The static result is in memory. Non-coplanar assemblies,
+drilling DOFs, general quadrilaterals, bending-extension coupling, laminates,
+eccentric stiffeners, separate `G13`/`G23`, edge tractions, body forces and
+artifacts remain out of scope.
+
 ## Plate research
 
 The rectangular MITC4 implementation covers hard simply supported edges under
