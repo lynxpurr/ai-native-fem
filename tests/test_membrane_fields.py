@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+import runpy
 
 import numpy as np
 import pytest
@@ -739,6 +740,13 @@ def test_scaled_residual_matches_the_planar_structure_helper():
     rotational = np.isin(np.arange(12) % 5, (3, 4))
     assert _scaled_residual(matrix, displacement, rhs, rotational, 2.0) == pytest.approx(
         _structure_residual(matrix, displacement, rhs, rotational, 2.0), rel=1e-12, abs=0.0)
+
+
+def test_flat_field_example_runs():
+    script = ROOT / "examples" / "flat-field" / "flat_field.py"
+    if not script.exists():
+        pytest.skip("examples ship in the sdist only")
+    runpy.run_path(str(script), run_name="__main__")
 
 
 def test_dense_and_sparse_paths_agree():
