@@ -37,7 +37,7 @@ _FLAT_DOFS_PER_NODE = 5
 _FLAT_DOF_LIMIT = 1800
 _FLAT_NODE_LIMIT = 360
 _FLAT_BENDING = ("clamped", "hard_simply_supported")
-_FLAT_MOUNT = ("minimal", "edge_fixed")
+_FLAT_MOUNT = ("minimal", "edge_fixed", "prescribed_only")
 _FLAT_FORMULATIONS = ("q4_full", "mitc4_rectangle")
 _FLAT_ORIENTATION_TOLERANCE = 1e-12
 _FLAT_ANGLE_LIMIT = 180.0
@@ -417,7 +417,7 @@ def _flat_field_fixed(nx, ny, bending, mount):
                     fixed.add((node, "beta_x"))
     if mount == "minimal":
         fixed.update({(0, "u"), (0, "v"), (nx, "v")})
-    else:
+    elif mount == "edge_fixed":
         for j in range(ny + 1):
             for i in range(nx + 1):
                 if i in (0, nx) or j in (0, ny):

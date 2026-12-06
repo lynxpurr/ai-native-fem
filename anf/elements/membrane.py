@@ -16,7 +16,14 @@ import numpy as np
 
 from ..materials import PlaneStressMaterial
 
-__all__ = ["MembraneQ4", "membrane_q4"]
+# Single adapter for the private anf.plate matrix constructors: the generalized
+# bending element below is their only consumer and anf/plate.py is never
+# modified, so a plate refactor has exactly one seam to follow.
+from ..plate import _SIGNS_X as _PLATE_SIGNS_X
+from ..plate import _SIGNS_Y as _PLATE_SIGNS_Y
+from ..plate import _curvature_matrix, _mitc4_shear_matrix
+
+__all__ = ["MembraneQ4", "membrane_q4", "plate_centre_curvature", "plate_q4_general"]
 
 _SIGNS_X = np.array([-1.0, 1.0, 1.0, -1.0])
 _SIGNS_Y = np.array([-1.0, -1.0, 1.0, 1.0])
@@ -90,3 +97,40 @@ class MembraneQ4:
     def membrane_forces(self, displacement, xi=0.0, eta=0.0):
         """Membrane forces ``[Nx, Ny, Nxy] = t * sigma`` in N/m at ``(xi, eta)``."""
         return self.thickness * self.stress(displacement, xi, eta)
+
+
+def plate_q4_general(width, height, bending, shear_coefficient, formulation):
+    """12x12 plate element ``[w, beta_x, beta_y]`` with a general bending matrix.
+
+    ``bending`` is ``Db = t^3 / 12 * Qbar`` and ``shear_coefficient`` is
+    ``kappa * g_trans * t``. The curvature and MITC4 shear matrices come from
+    :mod:`anf.plate` through the single import above; no matrix formula is
+    duplicated here. Returns the element and the unit-pressure load vector.
+    """
+    points, weights = np.polynomial.legendre.leggauss(2)
+    element = np.zeros((12, 12))
+    unit_load = np.zeros(12)
+    for xi, weight_xi in zip(points, weights):
+        for eta, weight_eta in zip(points, weights):
+            shape = (1.0 + _PLATE_SIGNS_X * xi) * (1.0 + _PLATE_SIGNS_Y * eta) / 4.0
+            dx = _PLATE_SIGNS_X * (1.0 + _PLATE_SIGNS_Y * eta) / (2.0 * width)
+            dy = _PLATE_SIGNS_Y * (1.0 + _PLATE_SIGNS_X * xi) / (2.0 * height)
+            curvature = _curvature_matrix(dx, dy)
+            if formulation == "mitc4_rectangle":
+                transverse = _mitc4_shear_matrix(xi, eta, width, height)
+            else:
+                transverse = np.zeros((2, 12))
+                transverse[0, ::3] = dx
+                transverse[1, ::3] = dy
+                transverse[0, 1::3] = -shape
+                transverse[1, 2::3] = -shape
+            measure = weight_xi * weight_eta * width * height / 4.0
+            element += measure * (curvature.T @ bending @ curvature
+                                  + shear_coefficient * transverse.T @ transverse)
+            unit_load[::3] += measure * shape
+    return element, unit_load
+
+
+def plate_centre_curvature(width, height):
+    """3x12 curvature matrix at the element centre ``xi = eta = 0``."""
+    return _curvature_matrix(_PLATE_SIGNS_X / (2.0 * width), _PLATE_SIGNS_Y / (2.0 * height))

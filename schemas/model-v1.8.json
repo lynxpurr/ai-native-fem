@@ -243,10 +243,11 @@
         "inplane_mount": {
           "enum": [
             "minimal",
-            "edge_fixed"
+            "edge_fixed",
+            "prescribed_only"
           ],
           "default": "minimal",
-          "description": "In-plane mount; minimal fixes u and v at the lower-left corner and v at the lower-right corner, edge_fixed fixes u and v on every boundary node."
+          "description": "In-plane mount; minimal fixes u and v at the lower-left corner and v at the lower-right corner, edge_fixed fixes u and v on every boundary node, and prescribed_only applies no in-plane preset so that the in-plane DOFs come from prescribed only."
         },
         "prescribed": {
           "type": "object",
