@@ -5,12 +5,14 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal, InvalidOperation
+from hashlib import sha256
 import json
 import math
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from .beam import Beam
+from .materials import stability_violation
 from .plate import Plate
 from .verification import _describe_case, _json, input_parameters
 
@@ -29,6 +31,16 @@ _SPATIAL_NODES = 100
 _SPATIAL_SEGMENTS = 400
 _SPATIAL_DOFS = 600
 _SPATIAL_MEMBER_ELEMENTS = 99
+_FLAT_FIELD = "flat_plate_field"
+_FLAT_DOF_NAMES = ("u", "v", "w", "beta_x", "beta_y")
+_FLAT_DOFS_PER_NODE = 5
+_FLAT_DOF_LIMIT = 1800
+_FLAT_NODE_LIMIT = 360
+_FLAT_BENDING = ("clamped", "hard_simply_supported")
+_FLAT_MOUNT = ("minimal", "edge_fixed")
+_FLAT_FORMULATIONS = ("q4_full", "mitc4_rectangle")
+_FLAT_ORIENTATION_TOLERANCE = 1e-12
+_FLAT_ANGLE_LIMIT = 180.0
 
 
 class ModelValidationError(ValueError):
@@ -299,6 +311,178 @@ def _plate(parameters, loads):
         raise ModelValidationError("/model/support", "unsupported_support",
                                    "mitc4_rectangle requires hard_simply_supported edges")
     return Plate(**parameters), _fields(loads, "/loads", ("pressure",))
+
+
+def _vector3(value, path):
+    if not isinstance(value, (list, tuple)) or len(value) != 3:
+        raise ModelValidationError(path, "invalid_type", "expected a three-component vector")
+    return [_number(item, _pointer(path, index)) for index, item in enumerate(value)]
+
+
+def _flat_field_material(value, path):
+    """Validate the schema 1.8 material block and return its normalized form."""
+    if not isinstance(value, Mapping):
+        raise ModelValidationError(path, "invalid_type", "expected an object")
+    if "kind" not in value:
+        raise ModelValidationError(_pointer(path, "kind"), "missing_field", "field is required")
+    kind = _choice(value["kind"], _pointer(path, "kind"), ("isotropic", "orthotropic"),
+                   "unsupported_material")
+    if kind == "isotropic":
+        row = _fields(value, path, ("kind", "young_modulus", "poisson_ratio"),
+                      {"axis_angle_deg": 0.0, "transverse_shear_modulus": None})
+        first = _positive(row["young_modulus"], _pointer(path, "young_modulus"))
+        poisson = _number(row["poisson_ratio"], _pointer(path, "poisson_ratio"))
+        if not abs(poisson) < 1.0:
+            raise ModelValidationError(
+                _pointer(path, "poisson_ratio"), "invalid_value",
+                "expected abs(nu) < 1 for a stable isotropic plane stress state")
+        second, shear = first, first / (2.0 * (1.0 + poisson))
+    else:
+        row = _fields(value, path, ("kind", "young_modulus_1", "young_modulus_2",
+                                    "poisson_ratio_12", "shear_modulus_12"),
+                      {"axis_angle_deg": 0.0, "transverse_shear_modulus": None})
+        first = _positive(row["young_modulus_1"], _pointer(path, "young_modulus_1"))
+        second = _positive(row["young_modulus_2"], _pointer(path, "young_modulus_2"))
+        poisson = _number(row["poisson_ratio_12"], _pointer(path, "poisson_ratio_12"))
+        shear = _positive(row["shear_modulus_12"], _pointer(path, "shear_modulus_12"))
+        reason = stability_violation(first, second, poisson, shear)
+        if reason is not None:
+            raise ModelValidationError(_pointer(path, "poisson_ratio_12"), "invalid_value",
+                                       f"plane-stress material rejected: {reason}")
+    angle = _number(row["axis_angle_deg"], _pointer(path, "axis_angle_deg"))
+    if not -_FLAT_ANGLE_LIMIT <= angle < _FLAT_ANGLE_LIMIT:
+        raise ModelValidationError(_pointer(path, "axis_angle_deg"), "invalid_value",
+                                   "expected an angle in [-180, 180) degrees")
+    transverse = row["transverse_shear_modulus"]
+    if transverse is None:
+        transverse = shear
+    else:
+        transverse = _positive(transverse, _pointer(path, "transverse_shear_modulus"))
+    return {"kind": kind, "young_modulus_1": first, "young_modulus_2": second,
+            "poisson_ratio_12": poisson, "shear_modulus_12": shear,
+            "axis_angle_deg": angle, "transverse_shear_modulus": transverse}
+
+
+def _flat_field_orientation(value, path):
+    """Validate the optional field basis and return it with the derived normal."""
+    row = _fields(value, path, ("e1", "e2"), {"origin": [0.0, 0.0, 0.0]})
+    origin = _vector3(row["origin"], _pointer(path, "origin"))
+    axes = {name: _vector3(row[name], _pointer(path, name)) for name in ("e1", "e2")}
+    for name, axis in axes.items():
+        norm = math.sqrt(sum(component * component for component in axis))
+        if norm == 0.0:
+            raise ModelValidationError(_pointer(path, name), "zero_length",
+                                       "orientation axis must be nonzero")
+        if abs(norm - 1.0) > _FLAT_ORIENTATION_TOLERANCE:
+            raise ModelValidationError(_pointer(path, name), "invalid_value",
+                                       "orientation axis must be a unit vector")
+    e1, e2 = axes["e1"], axes["e2"]
+    if abs(sum(left * right for left, right in zip(e1, e2))) > _FLAT_ORIENTATION_TOLERANCE:
+        raise ModelValidationError(_pointer(path, "e2"), "invalid_value",
+                                   "orientation axes must be orthogonal")
+    e3 = [e1[1] * e2[2] - e1[2] * e2[1],
+          e1[2] * e2[0] - e1[0] * e2[2],
+          e1[0] * e2[1] - e1[1] * e2[0]]
+    return {"origin": origin, "e1": e1, "e2": e2, "e3": e3}
+
+
+def _flat_field_node(value, path, nodes):
+    """Validate a node key and return its index."""
+    if not isinstance(value, str) or not value.isascii() or not value.isdigit():
+        raise ModelValidationError(path, "invalid_value", "expected a node index")
+    index = int(value)
+    if str(index) != value or not 0 <= index < nodes:
+        raise ModelValidationError(path, "invalid_value",
+                                   f"expected a node index below {nodes}")
+    return index
+
+
+def _flat_field_fixed(nx, ny, bending, mount):
+    """Node and DOF pairs fixed by the support pattern of a flat field."""
+    fixed = set()
+    width = nx + 1
+    for j in range(ny + 1):
+        for i in range(nx + 1):
+            node = j * width + i
+            on_x, on_y = i in (0, nx), j in (0, ny)
+            if not (on_x or on_y):
+                continue
+            fixed.add((node, "w"))
+            if bending == "clamped":
+                fixed.update({(node, "beta_x"), (node, "beta_y")})
+            else:
+                if on_x:
+                    fixed.add((node, "beta_y"))
+                if on_y:
+                    fixed.add((node, "beta_x"))
+    if mount == "minimal":
+        fixed.update({(0, "u"), (0, "v"), (nx, "v")})
+    else:
+        for j in range(ny + 1):
+            for i in range(nx + 1):
+                if i in (0, nx) or j in (0, ny):
+                    fixed.update({(j * width + i, "u"), (j * width + i, "v")})
+    return fixed
+
+
+def _flat_field(parameters, supports, loads):
+    """Validate a schema 1.8 flat composite field declaration."""
+    parameters = _fields(parameters, "/model",
+                         ("lx", "ly", "thickness", "nx", "ny", "material"),
+                         {"formulation": "q4_full", "shear_factor": 5 / 6, "orientation": None})
+    for name in ("lx", "ly", "thickness", "shear_factor"):
+        parameters[name] = _positive(parameters[name], f"/model/{name}")
+    for name in ("nx", "ny"):
+        parameters[name] = _count(parameters[name], f"/model/{name}", 2, _FLAT_NODE_LIMIT - 1)
+    nodes = (parameters["nx"] + 1) * (parameters["ny"] + 1)
+    if _FLAT_DOFS_PER_NODE * nodes > _FLAT_DOF_LIMIT:
+        raise ModelValidationError("/model", "size_limit",
+                                   "flat field mesh is limited to 1800 DOFs and 360 nodes")
+    formulation = _choice(parameters["formulation"], "/model/formulation",
+                          _FLAT_FORMULATIONS, "unsupported_formulation")
+    parameters["material"] = _flat_field_material(parameters["material"], "/model/material")
+    if parameters["orientation"] is not None:
+        parameters["orientation"] = _flat_field_orientation(parameters["orientation"],
+                                                            "/model/orientation")
+    supports = _fields(supports, "/supports", ("bending",),
+                       {"inplane_mount": "minimal", "prescribed": {}})
+    bending = _choice(supports["bending"], "/supports/bending", _FLAT_BENDING,
+                      "unsupported_support")
+    mount = _choice(supports["inplane_mount"], "/supports/inplane_mount", _FLAT_MOUNT,
+                    "unsupported_constraint")
+    if formulation == "mitc4_rectangle" and bending != "hard_simply_supported":
+        raise ModelValidationError("/supports/bending", "unsupported_support",
+                                   "mitc4_rectangle requires hard_simply_supported edges")
+    prescribed = supports["prescribed"]
+    if not isinstance(prescribed, Mapping):
+        raise ModelValidationError("/supports/prescribed", "invalid_type", "expected an object")
+    fixed = _flat_field_fixed(parameters["nx"], parameters["ny"], bending, mount)
+    normalized = {}
+    for key, row in prescribed.items():
+        node_path = _pointer("/supports/prescribed", key)
+        node = _flat_field_node(key, node_path, nodes)
+        if not isinstance(row, Mapping):
+            raise ModelValidationError(node_path, "invalid_type", "expected an object")
+        for name, value in row.items():
+            path = _pointer(node_path, name)
+            _choice(name, path, _FLAT_DOF_NAMES, "unsupported_constraint")
+            if (node, name) in fixed:
+                raise ModelValidationError(path, "invalid_value",
+                                           "DOF is already fixed by the support pattern")
+            normalized.setdefault(key, {})[name] = _number(value, path)
+    supports = {"bending": bending, "inplane_mount": mount, "prescribed": normalized}
+    loads = _fields(loads, "/loads", (), {"nodal": {}, "pressure": 0.0})
+    nodal = loads["nodal"]
+    if not isinstance(nodal, Mapping):
+        raise ModelValidationError("/loads/nodal", "invalid_type", "expected an object")
+    forces = {}
+    for key, row in nodal.items():
+        path = _pointer("/loads/nodal", key)
+        _flat_field_node(key, path, nodes)
+        row = _fields(row, path, ("force",))
+        forces[key] = _vector3(row["force"], _pointer(path, "force"))
+    loads = {"nodal": forces, "pressure": _number(loads["pressure"], "/loads/pressure")}
+    return parameters, loads, supports
 
 
 def _frame3d_section(value, path):
@@ -585,6 +769,7 @@ class ModelSpec:
     problem_type: str
     model: Beam | Plate | Mapping
     loads: Mapping
+    supports: Mapping | None
     mesh: StructureMesh | None
     analysis_type: str
     modes: int | None
@@ -593,12 +778,24 @@ class ModelSpec:
     def __init__(self, doc, *, _versions=("1.0", "1.1")):
         if isinstance(doc, (str, bytes)):
             doc = _decode_json(doc)
+        supports_block = None
+        if isinstance(doc, Mapping) and "supports" in doc:
+            declared = doc.get("schema_version")
+            if declared == "1.8":
+                supports_block = doc["supports"]
+                doc = {key: value for key, value in doc.items() if key != "supports"}
+            elif declared is not None:
+                # A declaration carrying the schema 1.8 support block under
+                # another version: report the version first.
+                _choice(declared, "/schema_version", _versions, "unsupported_schema")
         doc = _fields(doc, "", ("schema_version", "problem_type", "units", "model", "loads", "analysis"))
         version = _choice(doc["schema_version"], "/schema_version", _versions,
                           "unsupported_schema")
         kinds = (_BEAM, _PLATE) if version == "1.0" else (_STRUCTURE,)
         if version == "1.7":
             kinds = (_SPATIAL,)
+        if version == "1.8":
+            kinds = (_FLAT_FIELD,)
         kind = _choice(doc["problem_type"], "/problem_type", kinds, "unsupported_problem")
         units = _fields(doc["units"], "/units", _SI)
         for name, expected in _SI.items():
@@ -621,7 +818,12 @@ class ModelSpec:
             _choice(analysis["type"], "/analysis/type", ("static",), "unsupported_analysis")
             analysis_type, modes = "static", None
         mesh = None
-        if kind == _SPATIAL:
+        supports = None
+        if kind == _FLAT_FIELD:
+            if supports_block is None:
+                raise ModelValidationError("/supports", "missing_field", "field is required")
+            model, loads, supports = _flat_field(doc["model"], supports_block, doc["loads"])
+        elif kind == _SPATIAL:
             model, loads, mesh = _frame3d(doc["model"], doc["loads"])
         elif kind == _STRUCTURE:
             from .structures import _structure
@@ -656,6 +858,7 @@ class ModelSpec:
         object.__setattr__(self, "analysis_type", analysis_type)
         object.__setattr__(self, "modes", modes)
         object.__setattr__(self, "dynamics", dynamics)
+        object.__setattr__(self, "supports", None if supports is None else _freeze(supports))
         if version in ("1.2", "1.3") and len(_json(self.to_dict()).encode("utf-8")) > _JSON_LIMIT:
             raise ModelValidationError("", "size_limit", "normalized JSON is limited to 1 MiB")
 
@@ -666,13 +869,17 @@ class ModelSpec:
         else:
             analysis = {"type": self.analysis_type,
                         **({"modes": self.modes} if self.modes is not None else {})}
-        return {
-            "schema_version": self.schema_version, "problem_type": self.problem_type, "units": dict(_SI),
+        doc = {
+            "schema_version": self.schema_version, "problem_type": self.problem_type,
+            "units": dict(_SI),
             "model": (asdict(self.model) if isinstance(self.model, (Beam, Plate))
                       else _plain(self.model)),
-            "loads": _plain(self.loads),
-            "analysis": analysis,
         }
+        if self.supports is not None:
+            doc["supports"] = _plain(self.supports)
+        doc["loads"] = _plain(self.loads)
+        doc["analysis"] = analysis
+        return doc
 
 
 def validate_model(doc):
@@ -703,6 +910,11 @@ def validate_buckling_model(doc):
 def validate_frame3d_model(doc):
     """Validate a schema 1.7 spatial-structure declaration without solving."""
     return _validate_model(doc, ("1.7",))
+
+
+def validate_flat_field_model(doc):
+    """Validate a schema 1.8 flat composite field declaration without solving."""
+    return _validate_model(doc, ("1.8",))
 
 
 def _validate_model(doc, versions):
@@ -748,3 +960,12 @@ def canonical_frame3d_input_hash(model):
     del payload["schema_version"]
     payload["projection"] = "anf.spatial_structure.v1"
     return _describe_case(payload)[0]
+
+
+def canonical_flat_field_input_hash(model):
+    """Return the SHA-256 for a validated schema 1.8 flat field declaration."""
+    validated = _validate_model(model, ("1.8",))
+    payload = validated.to_dict()
+    del payload["schema_version"]
+    payload["projection"] = "anf.flat_plate_field.v1"
+    return sha256(_json(payload).encode("utf-8")).hexdigest()
