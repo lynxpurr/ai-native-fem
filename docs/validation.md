@@ -274,8 +274,9 @@ SciPy and 747 passed and 2 skipped with the `sparse` extra.
 Uniform-pressure rectangles, one-plane cantilever bending, planar truss/frame
 statics, cantilever parameter studies, the documented native mesh projections,
 schema 1.4 modal analysis, schema 1.5 harmonic and transient forced dynamics,
-schema 1.6 linearized elastic buckling and schema 1.7 spatial frame statics
-(Euler/Timoshenko, rotational connections) are the tested application families.
+schema 1.6 linearized elastic buckling, schema 1.7 spatial frame statics
+(Euler/Timoshenko, rotational connections) and schema 1.8 flat composite field
+statics (membrane plus plate bending) are the tested application families.
 The tests do not certify arbitrary inputs or engineering use. Dense assembly
 also restricts model size; the sparse backend does not remove the declared
 limits.
