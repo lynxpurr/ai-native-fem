@@ -198,6 +198,12 @@ without it, and the service needs no extra.
 - **Plate.** Reissner–Mindlin bending of an axis-aligned rectangle under
   uniform pressure. The default `q4_full` supports clamped and hard simply
   supported edges. Select `mitc4_rectangle` explicitly for hard simple support.
+- **Flat composite field.** Schema 1.8 `flat_plate_field`: a Q4 plane-stress
+  membrane with an isotropic or orthotropic material and a rotated material
+  axis, combined with the plate bending block on one coplanar rectangle under
+  nodal forces, uniform pressure and prescribed displacements. Python only,
+  with an in-memory result and separate membrane-force and plate-moment labels.
+  [Flat field kinematics](docs/field-kinematics.md)
 - **Planar structures.** Linear elastic `truss2d` and Euler–Bernoulli
   `frame2d` members with nodal loads, uniform transverse member loads,
   prescribed supports, reactions and local member-end actions (schema 1.1).

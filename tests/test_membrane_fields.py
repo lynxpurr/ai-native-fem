@@ -17,7 +17,7 @@ import pytest
 
 from anf._linear import relative_residual
 from anf.assembly import DenseAssembly
-from anf.elements.membrane import MembraneQ4, membrane_q4
+from anf.elements.membrane import MembraneQ4, membrane_q4, plate_q4_general
 from anf.materials import (
     PlaneStressMaterial,
     reduced_stiffness,
@@ -757,3 +757,93 @@ def test_dense_and_sparse_paths_agree():
     assert sparse.relative_residual <= MAX_RELATIVE_RESIDUAL
     assert sparse.backward_error <= 1e-12
     assert abs(dense.strain_energy - sparse.strain_energy) <= 1e-12 * abs(dense.strain_energy)
+
+
+# --------------------------------------------------------------------------- #
+# PR D: plate parity, degeneration against the public solver, MITC4 and scale
+# --------------------------------------------------------------------------- #
+
+
+def test_generalized_plate_element_matches_the_public_plate_element():
+    from anf.plate import Plate, plate_element
+
+    for formulation in ("q4_full", "mitc4_rectangle"):
+        model = Plate(lx=1.0, ly=1.0, thickness=THICKNESS, young_modulus=210e9,
+                      poisson_ratio=0.3, nx=8, ny=8, support="hard_simply_supported",
+                      formulation=formulation)
+        public, public_load = plate_element(model, 1.0 / 8, 1.0 / 8)
+        isotropic = PlaneStressMaterial.isotropic(210e9, 0.3)
+        bending = THICKNESS ** 3 / 12.0 * isotropic.rotated_stiffness
+        shear = model.shear_factor * isotropic.transverse_shear_modulus * THICKNESS
+        mine, my_load = plate_q4_general(1.0 / 8, 1.0 / 8, bending, shear, formulation)
+        # The generalized Db and shear coefficient agree with the public
+        # isotropic expressions to one ulp, not bitwise (design record 3.2).
+        assert np.max(np.abs(mine - public)) <= 1e-14 * np.max(np.abs(public))
+        assert np.array_equal(my_load, public_load)
+
+
+def test_a7_degeneration_against_the_public_solver():
+    from anf.plate import Plate, solve_plate
+
+    pressure = 1000.0
+    for formulation in ("q4_full", "mitc4_rectangle"):
+        model = Plate(lx=1.0, ly=1.0, thickness=THICKNESS, young_modulus=210e9,
+                      poisson_ratio=0.3, nx=8, ny=8, support="hard_simply_supported",
+                      formulation=formulation)
+        reference = solve_plate(model, pressure=pressure)
+        doc = declaration()
+        doc["model"].update(lx=1.0, ly=1.0, nx=8, ny=8, formulation=formulation,
+                            material={"kind": "isotropic", "young_modulus": 210e9, "poisson_ratio": 0.3})
+        doc["supports"] = {"bending": "hard_simply_supported", "inplane_mount": "minimal",
+                           "prescribed": {}}
+        doc["loads"] = {"pressure": pressure}
+        result = solve_flat_field(doc)
+        centre = 4 * 9 + 4
+        assert abs(result.displacement[5 * centre + 2] - reference.deflection[4, 4]) \
+            / abs(reference.deflection[4, 4]) <= 1e-10
+        assert abs(result.strain_energy - reference.strain_energy) \
+            / abs(reference.strain_energy) <= 1e-10
+        reactions = result.reactions.reshape(-1, 5)[:, 2].sum()
+        assert abs(reactions + pressure) <= 1e-9 * pressure
+        assert result.relative_residual <= MAX_RELATIVE_RESIDUAL
+        assert np.max(np.abs(result.element_membrane_forces)) == 0.0
+
+
+@pytest.mark.parametrize("formulation", ["q4_full", "mitc4_rectangle"])
+def test_a5_zero_modes_for_both_formulations(formulation):
+    parameters = _parameters(1.0, 1.0, 1, 1, _normalized_material(), formulation=formulation)
+    material = _field_material(_normalized_material(axis_angle_deg=math.degrees(0.2)))
+    _, _, _, _, membrane, plate, _ = _blocks(parameters, material)
+    single = np.zeros((20, 20))
+    nodes = _element_nodes(1, 1, 0, 0)
+    membrane_dofs = np.array([5 * node + k for node in nodes for k in (0, 1)])
+    plate_dofs = np.array([5 * node + k for node in nodes for k in (2, 3, 4)])
+    single[np.ix_(membrane_dofs, membrane_dofs)] = membrane
+    single[np.ix_(plate_dofs, plate_dofs)] = plate
+    eigenvalues = np.linalg.eigvalsh(single)
+    largest = float(eigenvalues[-1])
+    assert int(np.sum(np.abs(eigenvalues) <= 1e-12 * largest)) == 6
+    assert eigenvalues[6] > 1e-12 * largest
+
+
+def test_a11_max_size_dense_and_sparse():
+    pytest.importorskip("scipy.sparse")
+    from anf.backends.scipy import SparseSolve
+
+    prescribed = {str(j * 20): {"u": 0.0, "v": 0.0} for j in range(18)}
+    nodal = {str(j * 20 + 19): {"force": [120.0, -45.0, 0.0]}
+             for j in (17 // 3, 2 * 17 // 3, 17)}
+    doc = declaration()
+    doc["model"].update(lx=2.0, ly=1.0, nx=19, ny=17, formulation="q4_full",
+                        material={"kind": "isotropic", "young_modulus": 210e9, "poisson_ratio": 0.3})
+    doc["supports"] = {"bending": "hard_simply_supported",
+                       "inplane_mount": "prescribed_only", "prescribed": prescribed}
+    doc["loads"] = {"nodal": nodal, "pressure": 1000.0}
+    dense = solve_flat_field(doc)
+    sparse = solve_flat_field(doc, sparse=SparseSolve())
+    assert dense.mesh.dof_count == 1800
+    assert dense.relative_residual <= MAX_RELATIVE_RESIDUAL
+    assert dense.backward_error <= 1e-12
+    assert sparse.relative_residual <= MAX_RELATIVE_RESIDUAL
+    assert np.max(np.abs(dense.displacement - sparse.displacement)) <= 1e-12
+    assert math.isfinite(sparse.scaled_residual) and sparse.scaled_residual <= 1e-8
