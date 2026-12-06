@@ -29,6 +29,7 @@
     "anf/elements/frame2d.py",
     "anf/elements/frame3d.py",
     "anf/elements/membrane.py",
+    "anf/fields.py",
     "anf/joints.py",
     "anf/loads.py",
     "anf/materials/__init__.py",
