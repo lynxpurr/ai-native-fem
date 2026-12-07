@@ -7,7 +7,7 @@ input normalization, load-scale-independent residuals, numeric range failures
 and rejection of non-finite or unbalanced solutions: 67 cases in total, passing
 in both Linux environments. CI builds distributions and
 runs tests against the installed wheel outside the checkout.
-This record covers the tested prototype and the additions through 0.1.0a14. It
+This record covers the tested prototype and the additions through 0.1.0a15. It
 does not certify another development version of ANF. See [methods](methods.md) for
 equations and restrictions.
 
