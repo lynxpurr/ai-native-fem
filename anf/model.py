@@ -34,6 +34,8 @@ _SPATIAL_MEMBER_ELEMENTS = 99
 _FLAT_FIELD = "flat_plate_field"
 _LAMINATED = "laminated_plate"
 _LAMINATE_PLY_CAP = 64
+_STIFFENED = "stiffened_plate"
+_STIFFENER_CAP = 16
 _FLAT_DOF_NAMES = ("u", "v", "w", "beta_x", "beta_y")
 _FLAT_DOFS_PER_NODE = 5
 _FLAT_DOF_LIMIT = 1800
@@ -604,6 +606,82 @@ def _laminated(parameters, supports, loads):
     return parameters, loads, supports
 
 
+def _stiffener_rib(value, path, nx, ny):
+    """Validate one stiffener block and return its normalized form."""
+    row = _fields(value, path,
+                 ("axis", "line", "eccentricity", "section", "young_modulus",
+                  "poisson_ratio"),
+                 {"theory": "timoshenko", "shear_correction": None})
+    axis = _choice(row["axis"], _pointer(path, "axis"), ("x", "y"), "invalid_value")
+    limit = ny if axis == "x" else nx
+    line = _count(row["line"], _pointer(path, "line"), 0, limit)
+    eccentricity = _number(row["eccentricity"], _pointer(path, "eccentricity"))
+    section = _frame3d_section(row["section"], _pointer(path, "section"))
+    young_modulus = _positive(row["young_modulus"], _pointer(path, "young_modulus"))
+    poisson = _number(row["poisson_ratio"], _pointer(path, "poisson_ratio"))
+    if not 0.0 <= poisson < 0.5:
+        raise ModelValidationError(_pointer(path, "poisson_ratio"), "invalid_value",
+                                   "expected 0 <= poisson_ratio < 0.5")
+    theory = _choice(row["theory"], _pointer(path, "theory"), ("euler", "timoshenko"),
+                     "invalid_value")
+    shear_correction = None
+    if row["shear_correction"] is not None:
+        shear_correction = _positive(row["shear_correction"],
+                                      _pointer(path, "shear_correction"))
+        if theory != "timoshenko":
+            raise ModelValidationError(
+                _pointer(path, "shear_correction"), "invalid_value",
+                "shear_correction is only valid with theory timoshenko")
+    return {"axis": axis, "line": line, "eccentricity": eccentricity,
+            "section": section, "young_modulus": young_modulus,
+            "poisson_ratio": poisson, "theory": theory,
+            "shear_correction": shear_correction}
+
+
+def _stiffened(parameters, supports, loads):
+    """Validate a schema 1.10 stiffened plate declaration."""
+    parameters = _fields(parameters, "/model",
+                         ("lx", "ly", "thickness", "nx", "ny", "material", "stiffeners"),
+                         {"formulation": "q4_full", "shear_factor": 5 / 6})
+    for name in ("lx", "ly", "thickness", "shear_factor"):
+        parameters[name] = _positive(parameters[name], f"/model/{name}")
+    for name in ("nx", "ny"):
+        parameters[name] = _count(parameters[name], f"/model/{name}", 2, _FLAT_NODE_LIMIT - 1)
+    nodes = (parameters["nx"] + 1) * (parameters["ny"] + 1)
+    if _FLAT_DOFS_PER_NODE * nodes > _FLAT_DOF_LIMIT:
+        raise ModelValidationError("/model", "size_limit",
+                                   "stiffened meshes are limited to 1800 DOFs "
+                                   "and 360 nodes")
+    formulation = _choice(parameters["formulation"], "/model/formulation",
+                          _FLAT_FORMULATIONS, "unsupported_formulation")
+    parameters["material"] = _flat_field_material(parameters["material"], "/model/material")
+    stiffeners = parameters["stiffeners"]
+    if not isinstance(stiffeners, (list, tuple)):
+        raise ModelValidationError("/model/stiffeners", "invalid_type",
+                                   "expected an array of stiffeners")
+    if not stiffeners:
+        raise ModelValidationError("/model/stiffeners", "invalid_value",
+                                   "a stiffened plate needs at least one stiffener")
+    if len(stiffeners) > _STIFFENER_CAP:
+        raise ModelValidationError("/model/stiffeners", "size_limit",
+                                   f"a model is limited to {_STIFFENER_CAP} stiffeners")
+    ribs = [_stiffener_rib(rib, _pointer("/model/stiffeners", index),
+                          parameters["nx"], parameters["ny"])
+            for index, rib in enumerate(stiffeners)]
+    if len({rib["axis"] for rib in ribs}) > 1:
+        raise ModelValidationError("/model/stiffeners", "unsupported_constraint",
+                                   "one rib direction per model (crossing rejected)")
+    lines = [(rib["axis"], rib["line"]) for rib in ribs]
+    if len(lines) != len(set(lines)):
+        raise ModelValidationError("/model/stiffeners", "invalid_value",
+                                   "duplicate stiffener line")
+    parameters["stiffeners"] = ribs
+    supports, loads = _flat_supports_loads(
+        supports, loads, nodes, parameters["nx"], parameters["ny"],
+        formulation == "mitc4_rectangle")
+    return parameters, loads, supports
+
+
 def _frame3d_section(value, path):
     row = _fields(value, path, ("area", "iy", "iz", "j", "ip"))
     return {name: _positive(row[name], _pointer(path, name))
@@ -900,11 +978,11 @@ class ModelSpec:
         supports_block = None
         if isinstance(doc, Mapping) and "supports" in doc:
             declared = doc.get("schema_version")
-            if declared in ("1.8", "1.9"):
+            if declared in ("1.8", "1.9", "1.10"):
                 supports_block = doc["supports"]
                 doc = {key: value for key, value in doc.items() if key != "supports"}
             elif declared is not None:
-                # A declaration carrying the schema 1.8/1.9 support block under
+                # A declaration carrying the schema 1.8+ support block under
                 # another version: report the version first.
                 _choice(declared, "/schema_version", _versions, "unsupported_schema")
         doc = _fields(doc, "", ("schema_version", "problem_type", "units", "model", "loads", "analysis"))
@@ -917,6 +995,8 @@ class ModelSpec:
             kinds = (_FLAT_FIELD,)
         if version == "1.9":
             kinds = (_LAMINATED,)
+        elif version == "1.10":
+            kinds = (_STIFFENED,)
         kind = _choice(doc["problem_type"], "/problem_type", kinds, "unsupported_problem")
         units = _fields(doc["units"], "/units", _SI)
         for name, expected in _SI.items():
@@ -948,6 +1028,10 @@ class ModelSpec:
             if supports_block is None:
                 raise ModelValidationError("/supports", "missing_field", "field is required")
             model, loads, supports = _laminated(doc["model"], supports_block, doc["loads"])
+        elif kind == _STIFFENED:
+            if supports_block is None:
+                raise ModelValidationError("/supports", "missing_field", "field is required")
+            model, loads, supports = _stiffened(doc["model"], supports_block, doc["loads"])
         elif kind == _SPATIAL:
             model, loads, mesh = _frame3d(doc["model"], doc["loads"])
         elif kind == _STRUCTURE:
@@ -1107,4 +1191,18 @@ def canonical_laminated_plate_input_hash(model):
     payload = validated.to_dict()
     del payload["schema_version"]
     payload["projection"] = "anf.laminated_plate.v1"
+    return sha256(_json(payload).encode("utf-8")).hexdigest()
+
+
+def validate_stiffened_plate_model(doc):
+    """Validate a schema 1.10 stiffened plate declaration without solving."""
+    return _validate_model(doc, ("1.10",))
+
+
+def canonical_stiffened_plate_input_hash(model):
+    """Return the SHA-256 for a validated schema 1.10 stiffened declaration."""
+    validated = _validate_model(model, ("1.10",))
+    payload = validated.to_dict()
+    del payload["schema_version"]
+    payload["projection"] = "anf.stiffened_plate.v1"
     return sha256(_json(payload).encode("utf-8")).hexdigest()
