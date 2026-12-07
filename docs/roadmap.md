@@ -158,6 +158,23 @@ drilling DOFs, general quadrilaterals, bending-extension coupling, laminates,
 eccentric stiffeners, separate `G13`/`G23`, edge tractions, body forces and
 artifacts remain out of scope.
 
+## Laminated plates in 0.1.0a15
+
+Schema 1.9 adds one coplanar rectangular laminated plate: a bottom-to-top
+stack of 1..64 constant-thickness plies with inline isotropic or orthotropic
+materials, per-ply orientations in `[-180, 180)` degrees and optional
+separated transverse shear moduli, solved by the fully coupled FSDT element
+(`K_mb = -integral(B_m^T C B_b)`, unsymmetric layups keep the coupling
+matrix). The reported moments are kappa-conjugate (`M = -C eps0 + D kappa`,
+reducing to the schema 1.8 `D kappa` for symmetric stacks) and per-ply
+stresses are constitutive recoveries at the ply surfaces. A single scalar
+shear factor multiplies the 2x2 shear integral, the default `q4_full`
+formulation shear-locks on thin plates (an explicit limitation; use
+`mitc4_rectangle`), and the total thickness is derived from the ply stack.
+The static result is in memory. Interlaminar three-dimensional equilibrium,
+variable-thickness stacks, folded geometry, thermal or moisture loads,
+angle-ply closed-form references and artifacts remain out of scope.
+
 ## Plate research
 
 The rectangular MITC4 implementation covers hard simply supported edges under

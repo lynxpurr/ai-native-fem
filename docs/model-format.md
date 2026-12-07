@@ -110,6 +110,14 @@ Schema 1.8 adds `flat_plate_field` declarations; use
 `anf.model.validate_flat_field_model` and `anf.fields.solve_flat_field`. The
 result is returned in memory and is not an artifact.
 
+Schema 1.9 adds `laminated_plate` declarations; use
+`anf.model.validate_laminated_plate_model` and
+`anf.laminates.solve_laminated_plate`. The material block is a laminate stack
+(1..64 plies with inline materials, per-ply orientations and optional
+`transverse_shear_13`/`transverse_shear_23`); the model-level thickness is
+derived from the ply stack and does not exist as a field. The result is
+returned in memory and is not an artifact.
+
 The reader checks model-derived array names, shapes, units and positions,
 then compares member lengths and NPY headers before loading numeric data.
 Arrays use C-order little-endian float64 in NPY 1.0 members of a single-volume
