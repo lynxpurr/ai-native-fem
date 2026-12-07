@@ -1,0 +1,354 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/lynxpurr/ai-native-fem/develop/schemas/model-v1.9.json",
+  "title": "ANF model declaration 1.9",
+  "description": "Versioned SI inputs to the laminated plate solver: a bottom-to-top stack of 1..64 constant-thickness plies with inline isotropic or orthotropic materials and per-ply orientations, optional separated transverse shear moduli, and the coupled membrane-bending composite field on one coplanar rectangle. The total thickness is the sum of the ply thicknesses; a model-level thickness field does not exist. Runtime validation also checks UTF-8 JSON byte limits, duplicate keys, finite floating-point representation, the 1800-DOF mesh cap, the 64-ply cap and the support/prescribed overlap rule.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "problem_type",
+    "units",
+    "model",
+    "supports",
+    "loads",
+    "analysis"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.9"
+    },
+    "problem_type": {
+      "const": "laminated_plate"
+    },
+    "units": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "length",
+        "force",
+        "stress"
+      ],
+      "properties": {
+        "length": {
+          "const": "m"
+        },
+        "force": {
+          "const": "N"
+        },
+        "stress": {
+          "const": "Pa"
+        }
+      }
+    },
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lx",
+        "ly",
+        "nx",
+        "ny",
+        "material"
+      ],
+      "properties": {
+        "lx": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Field extent along e1 in m."
+        },
+        "ly": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Field extent along e2 in m."
+        },
+        "nx": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 359,
+          "description": "Elements along e1. The mesh is limited to 5 * (nx + 1) * (ny + 1) <= 1800 DOFs."
+        },
+        "ny": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 359,
+          "description": "Elements along e2. The mesh is limited to 5 * (nx + 1) * (ny + 1) <= 1800 DOFs."
+        },
+        "material": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "plies"
+          ],
+          "properties": {
+            "kind": {
+              "const": "laminate"
+            },
+            "plies": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 64,
+              "description": "Bottom-to-top ply stack, mid-plane centred (z = 0 at the total-thickness midpoint); plies[0] is the bottom ply.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "angle_deg",
+                  "thickness",
+                  "material"
+                ],
+                "properties": {
+                  "angle_deg": {
+                    "type": "number",
+                    "minimum": -180,
+                    "exclusiveMaximum": 180,
+                    "description": "Layer orientation relative to field axis e1, right-handed counter-clockwise positive, in degrees. Out-of-range angles are rejected, never reduced."
+                  },
+                  "thickness": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Constant ply thickness in m; the model thickness is the sum over plies."
+                  },
+                  "transverse_shear_13": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Transverse shear modulus G13 of this ply in Pa; defaults to the ply material's G12."
+                  },
+                  "transverse_shear_23": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Transverse shear modulus G23 of this ply in Pa; defaults to the ply material's G12."
+                  },
+                  "material": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "kind",
+                          "young_modulus",
+                          "poisson_ratio"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "const": "isotropic"
+                          },
+                          "young_modulus": {
+                            "type": "number",
+                            "exclusiveMinimum": 0,
+                            "description": "Young's modulus E in Pa."
+                          },
+                          "poisson_ratio": {
+                            "type": "number",
+                            "exclusiveMinimum": -1,
+                            "exclusiveMaximum": 1,
+                            "description": "Poisson ratio nu; the in-plane shear modulus is G12 = E / (2 (1 + nu))."
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "kind",
+                          "young_modulus_1",
+                          "young_modulus_2",
+                          "poisson_ratio_12",
+                          "shear_modulus_12"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "const": "orthotropic"
+                          },
+                          "young_modulus_1": {
+                            "type": "number",
+                            "exclusiveMinimum": 0,
+                            "description": "E1 along material axis 1 in Pa."
+                          },
+                          "young_modulus_2": {
+                            "type": "number",
+                            "exclusiveMinimum": 0,
+                            "description": "E2 along material axis 2 in Pa."
+                          },
+                          "poisson_ratio_12": {
+                            "type": "number",
+                            "description": "Requires abs(nu12) < sqrt(E1 / E2); nu21 = nu12 * E2 / E1."
+                          },
+                          "shear_modulus_12": {
+                            "type": "number",
+                            "exclusiveMinimum": 0,
+                            "description": "In-plane shear modulus G12 in Pa."
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "formulation": {
+          "enum": [
+            "q4_full",
+            "mitc4_rectangle"
+          ],
+          "default": "q4_full",
+          "description": "Bending formulation of the coupled element; mitc4_rectangle requires hard_simply_supported edges. q4_full shear-locks on thin plates, which is an explicit limitation."
+        },
+        "shear_factor": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 0.8333333333333334,
+          "description": "Single scalar transverse shear factor kappa multiplying the whole 2x2 shear integral; an explicit approximation."
+        },
+        "orientation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "e1",
+            "e2"
+          ],
+          "properties": {
+            "origin": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3,
+              "default": [
+                0,
+                0,
+                0
+              ],
+              "description": "Field origin in global coordinates, in m."
+            },
+            "e1": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3,
+              "description": "Unit field axis e1 in global components."
+            },
+            "e2": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3,
+              "description": "Unit field axis e2 in global components; e3 = e1 x e2 must be right-handed."
+            }
+          }
+        }
+      }
+    },
+    "supports": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bending"
+      ],
+      "properties": {
+        "bending": {
+          "enum": [
+            "clamped",
+            "hard_simply_supported"
+          ],
+          "description": "Bending boundary rule of the coupled field."
+        },
+        "inplane_mount": {
+          "enum": [
+            "minimal",
+            "edge_fixed",
+            "prescribed_only"
+          ],
+          "default": "minimal",
+          "description": "In-plane mount; minimal fixes u and v at the lower-left corner and v at the lower-right corner, edge_fixed fixes u and v on every boundary node, and prescribed_only applies no in-plane preset so that the in-plane DOFs come from prescribed only."
+        },
+        "prescribed": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "u": {
+                "type": "number"
+              },
+              "v": {
+                "type": "number"
+              },
+              "w": {
+                "type": "number"
+              },
+              "beta_x": {
+                "type": "number"
+              },
+              "beta_y": {
+                "type": "number"
+              }
+            }
+          },
+          "default": {},
+          "description": "Prescribed field-axis DOF values per node; interior nodes are allowed and a DOF already fixed by the support pattern is rejected."
+        }
+      }
+    },
+    "loads": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "nodal": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "force"
+            ],
+            "properties": {
+              "force": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 3,
+                "maxItems": 3,
+                "description": "Global XYZ nodal force in N."
+              }
+            }
+          },
+          "default": {},
+          "description": "Nodal forces per node."
+        },
+        "pressure": {
+          "type": "number",
+          "default": 0,
+          "description": "Uniform pressure along +e3 in Pa."
+        }
+      }
+    },
+    "analysis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "const": "static"
+        }
+      }
+    }
+  }
+}

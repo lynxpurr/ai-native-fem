@@ -19,3 +19,4 @@ include schemas/model-v1.5.json schemas/harmonic-results-v1.5.json schemas/trans
 include schemas/model-v1.6.json
 include schemas/model-v1.7.json
 include schemas/model-v1.8.json
+include schemas/model-v1.9.json
