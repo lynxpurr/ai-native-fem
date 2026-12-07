@@ -206,6 +206,13 @@ without it, and the service needs no extra.
   nodal forces, uniform pressure and prescribed displacements. Python only,
   with an in-memory result and separate membrane-force and plate-moment labels.
   [Flat field kinematics](docs/field-kinematics.md)
+- **Laminated plates.** Schema 1.9 `laminated_plate`: first-order
+  shear-deformation statics of one rectangular laminate with 1..64
+  constant-thickness plies, per-ply inline isotropic or orthotropic materials
+  and orientations, optional separated transverse shear moduli, and the fully
+  coupled membrane-bending element (`B != 0` supported). Python only, with an
+  in-memory result, kappa-conjugate moments and per-ply surface stresses.
+  [Laminated plates guide](docs/laminates.md)
 - **Planar structures.** Linear elastic `truss2d` and Euler–Bernoulli
   `frame2d` members with nodal loads, uniform transverse member loads,
   prescribed supports, reactions and local member-end actions (schema 1.1).

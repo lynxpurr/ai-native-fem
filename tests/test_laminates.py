@@ -499,6 +499,8 @@ def test_schema_file_and_packaging_inventory():
     payload = json.loads(schema_path.read_text())
     assert payload["properties"]["schema_version"]["const"] == "1.9"
     assert payload["properties"]["problem_type"]["const"] == "laminated_plate"
+    assert set(payload["required"]) == {
+        "schema_version", "problem_type", "units", "model", "supports", "loads", "analysis"}
     assert "include schemas/model-v1.9.json" in manifest_path.read_text()
     inventory = json.loads(inventory_path.read_text())
     assert "schemas/model-v1.9.json" in inventory["source_distribution"]
@@ -911,3 +913,242 @@ def test_dense_and_sparse_paths_agree():
     assert sparse.relative_residual <= 1e-8
     assert abs(dense.strain_energy - sparse.strain_energy) <= 1e-12 * abs(
         dense.strain_energy)
+
+
+# ---------------------------------------------------------------------------
+# PR D: closed-form anchors (L8-L12) and the example
+# ---------------------------------------------------------------------------
+
+E2_REDDY = 1.0e9
+
+
+def _modal_systems(laminate, lx, ly, load_modes):
+    """Per-mode (bending stiffness, shear stiffness, load, centre sign) tuples.
+
+    Independent analytic modal (Galerkin) reference for S-1 cross-ply plates;
+    shares no discretisation code with the element. Per mode (m, n):
+    u0 = U cos(ax) sin(by), v0 = V sin(ax) cos(by), w = W sin(ax) sin(by),
+    beta_x = Fx cos(ax) sin(by), beta_y = Fy sin(ax) cos(by). The modal matrix
+    is affine in the shear factor, so kappa sweeps reuse these systems.
+    """
+    a_stiff, c_stiff, d_stiff, shear_s = laminate.abd()
+    if abs(shear_s[0, 1]) > 1e-12 * max(abs(shear_s[0, 0]), abs(shear_s[1, 1])):
+        raise ValueError("modal reference requires a diagonal A_s (cross-ply)")
+    systems = []
+    for (m, n), q_mn in load_modes.items():
+        alpha, beta = m * math.pi / lx, n * math.pi / ly
+
+        def eps0_amp(x):
+            u, v = x[0], x[1]
+            return np.array([-u * alpha, -v * beta, -u * beta - v * alpha])
+
+        def kappa_amp(x):
+            fx, fy = x[3], x[4]
+            return np.array([-fx * alpha, -fy * beta, -fx * beta - fy * alpha])
+
+        def shear_amp(x):
+            return np.array([x[2] * alpha - x[3], x[2] * beta - x[4]])
+
+        k_bending = np.zeros((5, 5))
+        k_shear = np.zeros((5, 5))
+        for row in range(5):
+            for col in range(5):
+                unit_r = np.zeros(5); unit_r[row] = 1.0
+                unit_c = np.zeros(5); unit_c[col] = 1.0
+                e_r, k_r = eps0_amp(unit_r), kappa_amp(unit_r)
+                e_c, k_c = eps0_amp(unit_c), kappa_amp(unit_c)
+                g_r, g_c = shear_amp(unit_r), shear_amp(unit_c)
+                k_bending[row, col] = (e_r @ a_stiff @ e_c + k_r @ d_stiff @ k_c
+                                       - e_r @ c_stiff @ k_c - k_r @ c_stiff @ e_c)
+                k_shear[row, col] = g_r @ shear_s @ g_c
+        rhs = np.zeros(5)
+        rhs[2] = q_mn
+        centre_sign = math.sin(m * math.pi / 2.0) * math.sin(n * math.pi / 2.0)
+        systems.append((k_bending, k_shear, rhs, centre_sign))
+    return systems
+
+
+def _uniform_load_modes(pressure, terms):
+    """Fourier amplitudes q_mn = 16 q0 / (pi^2 m n) of a uniform pressure."""
+    return {(m, n): 16.0 * pressure / (math.pi ** 2 * m * n)
+            for m in range(1, terms + 1, 2) for n in range(1, terms + 1, 2)}
+
+
+def _modal_deflection(laminate, shear_factor, lx, ly, load_modes):
+    total_w = 0.0
+    for k_bending, k_shear, rhs, centre_sign in _modal_systems(
+            laminate, lx, ly, load_modes):
+        amplitude = np.linalg.solve(k_bending + shear_factor * k_shear, rhs)
+        total_w += centre_sign * amplitude[2]
+    return total_w
+
+
+def _udl_document(plies, grid, *, mount="minimal", shear_factor=SHEAR_FACTOR):
+    doc = {
+        "schema_version": "1.9", "problem_type": "laminated_plate",
+        "units": {"length": "m", "force": "N", "stress": "Pa"},
+        "model": {"lx": 1.0, "ly": 1.0, "nx": grid, "ny": grid,
+                  "material": {"kind": "laminate", "plies": plies},
+                  "formulation": "mitc4_rectangle", "shear_factor": shear_factor},
+        "supports": {"bending": "hard_simply_supported", "inplane_mount": mount,
+                     "prescribed": {}},
+        "loads": {"nodal": {}, "pressure": 1.0e3},
+        "analysis": {"type": "static"},
+    }
+    return doc
+
+
+def _centre_deflection(result, grid):
+    centre = (grid // 2) * (grid + 1) + grid // 2
+    return float(result.displacement[5 * centre + 2])
+
+
+def _s1_inplane_prescribed(grid):
+    """v = 0 on x-edges and u = 0 on y-edges (S-1 tangential constraint)."""
+    prescribed = {}
+    for j in range(grid + 1):
+        for i in (0, grid):
+            prescribed[str(j * (grid + 1) + i)] = {"v": 0.0}
+    for i in range(grid + 1):
+        for j in (0, grid):
+            prescribed.setdefault(str(j * (grid + 1) + i), {})["u"] = 0.0
+    return prescribed
+
+
+def test_l8_symmetric_reddy_udl_against_the_modal_closed_form():
+    plies = [reddy_ply(angle, 0.025, transverse_shear_23=REDDY_G23)
+             for angle in (0.0, 90.0, 90.0, 0.0)]
+    result = solve_laminated_plate(_udl_document(plies, 16))
+    layup = reddy_laminate((0.0, 90.0, 90.0, 0.0), 0.025, shear23=REDDY_G23)
+    closed = _modal_deflection(layup, SHEAR_FACTOR, 1.0, 1.0,
+                               _uniform_load_modes(1.0e3, 199))
+    fe_w = _centre_deflection(result, 16)
+    assert abs(fe_w - closed) / abs(closed) <= 1e-3
+    wbar = 100.0 * E2_REDDY * layup.thickness ** 3 * fe_w / 1.0e3
+    assert abs(wbar - 1.0247) / 1.0247 <= 2e-3          # recorded 1.0247
+    closed_99 = _modal_deflection(layup, SHEAR_FACTOR, 1.0, 1.0,
+                                  _uniform_load_modes(1.0e3, 99))
+    assert abs(closed - closed_99) / abs(closed) <= 1e-6
+    assert result.relative_residual <= 1e-8
+
+
+def test_l9_antisymmetric_udl_with_the_s1_pointwise_prescriptions():
+    plies = [reddy_ply(angle, 0.05, transverse_shear_23=REDDY_G23)
+             for angle in (0.0, 90.0)]
+    doc = _udl_document(plies, 12, mount="prescribed_only")
+    doc["supports"]["prescribed"] = _s1_inplane_prescribed(12)
+    result = solve_laminated_plate(doc)
+    layup = reddy_laminate((0.0, 90.0), 0.05, shear23=REDDY_G23)
+    closed = _modal_deflection(layup, SHEAR_FACTOR, 1.0, 1.0,
+                               _uniform_load_modes(1.0e3, 199))
+    fe_w = _centre_deflection(result, 12)
+    assert abs(fe_w - closed) / abs(closed) <= 8e-3
+    wbar = 100.0 * E2_REDDY * layup.thickness ** 3 * fe_w / 1.0e3
+    assert abs(wbar - 1.9411) / 1.9411 <= 8e-3          # recorded 1.9411
+    assert result.relative_residual <= 1e-8
+
+
+def test_l10_separated_transverse_shear_softens_the_plate():
+    plies = [cfrp_ply(angle, 0.025, transverse_shear_13=G13_SEP,
+                      transverse_shear_23=G23_SEP)
+             for angle in (0.0, 90.0, 90.0, 0.0)]
+    result = solve_laminated_plate(_udl_document(plies, 12))
+    layup = Laminate([Ply(cfrp(), angle, 0.025, shear13=G13_SEP, shear23=G23_SEP)
+                      for angle in (0.0, 90.0, 90.0, 0.0)])
+    closed = _modal_deflection(layup, SHEAR_FACTOR, 1.0, 1.0,
+                               _uniform_load_modes(1.0e3, 199))
+    fe_w = _centre_deflection(result, 12)
+    assert abs(fe_w - closed) / abs(closed) <= 2e-3
+    equal = Laminate([Ply(cfrp(), angle, 0.025)
+                      for angle in (0.0, 90.0, 90.0, 0.0)])
+    equal_result = solve_laminated_plate(
+        _udl_document([cfrp_ply(angle, 0.025)
+                       for angle in (0.0, 90.0, 90.0, 0.0)], 12))
+    equal_w = _centre_deflection(equal_result, 12)
+    assert (fe_w - equal_w) / equal_w >= 0.10            # recorded +18.7%
+
+
+def test_l11_isotropic_classic_coefficient_and_the_thin_limit():
+    layup = Laminate([Ply(isotropic(), 0.0, 0.01)])
+    result = solve_laminated_plate(_udl_document(
+        [{"angle_deg": 0.0, "thickness": 0.01,
+          "material": dict(ISO, kind="isotropic")}], 16))
+    fe_w = _centre_deflection(result, 16)
+    rigidity = 210e9 * 0.01 ** 3 / (12.0 * (1.0 - 0.3 ** 2))
+    classic = 0.004062 * 1.0e3 / rigidity
+    assert abs(fe_w - classic) / classic <= 2e-3
+
+    # thin-limit consistency with the published [0/90] column (a/h = 100):
+    # the published Exact rows belong to Reddy's higher-order theory, so only
+    # the thin limit is gated (recorded +0.016%)
+    ply_t = 0.01 / 2.0
+    thin = Laminate([Ply(reddy(), 0.0, ply_t, shear23=REDDY_G23),
+                     Ply(reddy(), 90.0, ply_t, shear23=REDDY_G23)])
+    closed = _modal_deflection(thin, SHEAR_FACTOR, 1.0, 1.0,
+                               _uniform_load_modes(1.0e3, 199))
+    wbar = 100.0 * E2_REDDY * thin.thickness ** 3 * closed / 1.0e3
+    assert abs(wbar - 1.6977) / 1.6977 <= 5e-3
+
+
+@pytest.mark.parametrize("label,angles,ply_t,mount", [
+    ("symmetric", (0.0, 90.0, 90.0, 0.0), 0.025, "minimal"),
+    ("antisymmetric", (0.0, 90.0), 0.05, "prescribed_only"),
+])
+def test_l12_mesh_convergence_is_monotone(label, angles, ply_t, mount):
+    layup = reddy_laminate(angles, ply_t, shear23=REDDY_G23)
+    closed = _modal_deflection(layup, SHEAR_FACTOR, 1.0, 1.0,
+                               _uniform_load_modes(1.0e3, 199))
+    plies = [reddy_ply(angle, ply_t, transverse_shear_23=REDDY_G23)
+             for angle in angles]
+    errors = []
+    for grid in (4, 6, 8, 12, 16):
+        doc = _udl_document(plies, grid, mount=mount)
+        if mount == "prescribed_only":
+            doc["supports"]["prescribed"] = _s1_inplane_prescribed(grid)
+        result = solve_laminated_plate(doc)
+        errors.append(abs(_centre_deflection(result, grid) - closed) / abs(closed))
+    assert all(left >= right for left, right in zip(errors, errors[1:]))
+    if label == "symmetric":
+        assert errors[0] <= 8e-3
+        assert errors[-1] <= 1e-3
+    else:
+        assert errors[0] <= 4e-2
+        assert errors[-1] <= 5e-3
+
+
+def test_l12_thickness_sweep_stays_within_the_band():
+    errors = {}
+    for aspect in (4, 10, 20, 100):
+        ply_t = 0.1 / aspect / 4.0
+        layup = reddy_laminate((0.0, 90.0, 90.0, 0.0), ply_t, shear23=REDDY_G23)
+        closed = _modal_deflection(layup, SHEAR_FACTOR, 1.0, 1.0,
+                                   _uniform_load_modes(1.0e3, 199))
+        plies = [reddy_ply(angle, ply_t, transverse_shear_23=REDDY_G23)
+                 for angle in (0.0, 90.0, 90.0, 0.0)]
+        result = solve_laminated_plate(_udl_document(plies, 16))
+        errors[aspect] = abs(_centre_deflection(result, 16) - closed) / abs(closed)
+        assert errors[aspect] <= 5e-3
+
+
+def test_l12_q4_full_shear_locking_is_the_documented_limitation():
+    ply_t = 0.1 / 100 / 4.0
+    layup = reddy_laminate((0.0, 90.0, 90.0, 0.0), ply_t, shear23=REDDY_G23)
+    closed = _modal_deflection(layup, SHEAR_FACTOR, 1.0, 1.0,
+                               _uniform_load_modes(1.0e3, 199))
+    plies = [reddy_ply(angle, ply_t, transverse_shear_23=REDDY_G23)
+             for angle in (0.0, 90.0, 90.0, 0.0)]
+    ratios = {}
+    for formulation in ("mitc4_rectangle", "q4_full"):
+        doc = _udl_document(plies, 16)
+        doc["model"]["formulation"] = formulation
+        result = solve_laminated_plate(doc)
+        ratios[formulation] = _centre_deflection(result, 16) / closed
+    assert ratios["q4_full"] <= 0.05        # recorded 0.0126 (shear locking)
+    assert ratios["mitc4_rectangle"] >= 0.98
+
+
+def test_laminated_example_runs():
+    import runpy
+
+    runpy.run_path(str(ROOT / "examples" / "laminated-plate" / "laminated_plate.py"),
+                   run_name="__main__")

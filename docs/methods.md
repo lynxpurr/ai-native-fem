@@ -150,6 +150,24 @@ material-axis rotation, `A = t Qbar(theta)` and `D = t^3/12 Qbar(theta)` with
 block. Membrane forces and plate moments are reported as separate labels. See
 [Flat field kinematics](field-kinematics.md).
 
+## Laminated plates
+
+`anf.laminates.solve_laminated_plate` extends the flat composite field to a
+bottom-to-top ply stack (schema 1.9): each ply contributes its rotated
+`Qbar(theta_k)` to the section matrices `A = sum Qbar t`,
+`C = sum Qbar t zbar` (the classical coupling matrix `B`),
+`D = sum Qbar (t zbar^2 + t^3/12)` and the transverse-shear integral
+`A_s = sum A_k^T diag(g13, g23) A_k t`. The kinematics stay
+`u = u0 - z beta` with `eps(z) = eps0 - z kappa`, so the element carries the
+coupling block `K_mb = -integral(B_m^T C B_b)` and the reported moment is the
+kappa-conjugate `M = -C eps0 + D kappa`, which reduces to the schema 1.8
+`D kappa` for a symmetric stack. A single scalar `shear_factor` multiplies
+the whole 2x2 shear block. The `q4_full` formulation shear-locks on thin
+plates (an explicit limitation; use `mitc4_rectangle`), per-ply stresses are
+constitutive recoveries at the ply surfaces, and a laminate under schema 1.8
+is rejected so no declaration can lose the coupling matrix. See
+[Laminated plates](laminates.md).
+
 ## Restrictions
 
 The plate model is limited to homogeneous isotropic, rectangular and
@@ -157,6 +175,11 @@ small-displacement cases. The schema 1.8 flat composite field adds the
 orthotropic plane-stress membrane on the same rectangle, limited to one
 coplanar rectangle, a homogeneous symmetric section, nodal forces, uniform
 pressure and prescribed displacements, with no artifact, CLI or MCP surface.
+The schema 1.9 laminated plate keeps the same rectangle, supports and loads
+with a constant-thickness ply stack (1..64 plies, one layup over the field),
+per-ply inline materials and a single scalar shear factor; interlaminar
+three-dimensional stress recovery, variable-thickness stacks and thermal or
+moisture loads are out of scope.
 Planar models are limited to the documented node,
 member, support and load forms, with releases and springs only where declared.
 Spatial frames are limited to the schema 1.7 node, member, section, support,
