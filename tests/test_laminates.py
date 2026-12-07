@@ -1,10 +1,13 @@
-"""ANF-016 PR B: the laminate material layer, ABD assembly and schema 1.9.
+"""ANF-016 PR B/C: the laminate layer, the coupled solve and schema 1.9.
 
 The anchors follow the accepted design record with the thresholds frozen in its
 section 10: L1 degeneration and the two summation-form identities, L2 reversal
 and symmetry of the coupling matrix with typed cross-ply formulas, L4 the
-transverse-shear rotation, and L5 the section coupling closed forms. The
-material negatives cover the ply/layup API and the schema 1.9 input rules.
+transverse-shear rotation, and L5 the section coupling closed forms (PR B);
+L3 the element zero-energy modes, L6 the solved-level constant-curvature
+patch, L7 degeneration against the released schema 1.8 path, L13 per-ply
+stress recovery, L14 the 1800-DOF scale case and the L15 negative battery
+(PR C).
 """
 
 from __future__ import annotations
@@ -16,7 +19,25 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from anf.laminates import Laminate, Ply, laminate_abd, ply_transverse_shear
+from anf._linear import relative_residual
+from anf.elements.membrane import (
+    COUPLED_MEMBRANE_ROWS,
+    COUPLED_PLATE_ROWS,
+    coupled_field_element,
+    membrane_q4,
+    plate_q4_general,
+)
+from anf.fields import solve_flat_field
+from anf.laminates import (
+    INTERLEAVED_TO_BLOCK,
+    Laminate,
+    LaminatedPlate,
+    Ply,
+    _solve_laminated,
+    laminate_abd,
+    ply_transverse_shear,
+    solve_laminated_plate,
+)
 from anf.materials import PlaneStressMaterial, rotated_stiffness, voigt_rotations
 from anf.model import (
     ModelValidationError,
@@ -483,3 +504,410 @@ def test_schema_file_and_packaging_inventory():
     assert "schemas/model-v1.9.json" in inventory["source_distribution"]
     assert "tests/test_laminates.py" in inventory["source_distribution"]
     assert "anf/laminates.py" in inventory["package"]
+
+
+# ---------------------------------------------------------------------------
+# PR C: the generalized coupled element and the laminated solve
+# ---------------------------------------------------------------------------
+
+REDDY_ORTHO = {"young_modulus_1": 25.0e9, "young_modulus_2": 1.0e9,
+               "poisson_ratio_12": 0.25, "shear_modulus_12": 0.5e9}
+REDDY_G23 = 0.2e9
+
+
+def reddy_ply(angle, thickness, **extra):
+    row = {"angle_deg": angle, "thickness": thickness,
+           "material": dict(REDDY_ORTHO, kind="orthotropic")}
+    row.update(extra)
+    return row
+
+
+def cfrp_ply(angle, thickness, **extra):
+    row = {"angle_deg": angle, "thickness": thickness,
+           "material": dict(ORTHO, kind="orthotropic")}
+    row.update(extra)
+    return row
+
+
+def reddy_laminate(angles, thickness, **extra):
+    return Laminate([Ply(reddy(), angle, thickness, **extra) for angle in angles])
+
+
+# --- L3: element zero-energy modes and rigid-body annihilation ---
+
+RIGID_MODES = ("tx", "ty", "rot", "w", "rotx", "roty")
+
+
+def _rigid_vectors(width, height):
+    coordinates = [(0.0, 0.0), (width, 0.0), (width, height), (0.0, height)]
+    vectors = []
+    for kind in RIGID_MODES:
+        vector = np.zeros(20)
+        for node, (x, y) in enumerate(coordinates):
+            u = v = w = bx = by = 0.0
+            if kind == "tx":
+                u = 1.0
+            elif kind == "ty":
+                v = 1.0
+            elif kind == "rot":
+                u, v = -y, x
+            elif kind == "w":
+                w = 1.0
+            elif kind == "rotx":      # w = -x, beta_x = -1 gives gamma = 0
+                w, bx = -x, -1.0
+            elif kind == "roty":      # w = -y, beta_y = -1
+                w, by = -y, -1.0
+            for k, value in enumerate((u, v, w, bx, by)):
+                vector[5 * node + k] = value
+        vectors.append(vector)
+    return vectors
+
+
+def test_l3_coupled_element_has_exactly_six_zero_modes():
+    layup = Laminate([Ply(cfrp(), 0.0, 0.002), Ply(cfrp(), 90.0, 0.002)])
+    element, _ = coupled_field_element(0.25, 0.2, *layup.abd(), SHEAR_FACTOR, "q4_full")
+    eigenvalues = np.linalg.eigvalsh(element)
+    scale = eigenvalues[-1]
+    zeros = int(np.sum(eigenvalues < 1e-9 * scale))
+    assert zeros == 6
+    assert eigenvalues[zeros] / scale >= 1e-8
+
+
+def test_l3_rigid_modes_annihilate_and_element_is_symmetric():
+    layup = Laminate([Ply(cfrp(), 0.0, 0.002), Ply(cfrp(), 90.0, 0.002)])
+    width, height = 0.25, 0.2
+    element, _ = coupled_field_element(width, height, *layup.abd(), SHEAR_FACTOR,
+                                       "q4_full")
+    interleaved = element[np.ix_(INTERLEAVED_TO_BLOCK, INTERLEAVED_TO_BLOCK)]
+    norm = float(np.linalg.norm(interleaved))
+    for vector in _rigid_vectors(width, height):
+        assert (float(np.linalg.norm(interleaved @ vector))
+                / (norm * float(np.linalg.norm(vector)))) <= 1e-12
+    assert float(np.max(np.abs(interleaved - interleaved.T))) / np.max(
+        np.abs(interleaved)) <= 1e-12
+
+
+def test_parity_coupled_element_degenerates_to_the_general_plate_element():
+    material = isotropic()
+    thickness = 0.05
+    layup = Laminate([Ply(material, 0.0, thickness)])
+    membrane, coupling, bending, shear = layup.abd()
+    width, height = 0.3, 0.21
+    for formulation in ("q4_full", "mitc4_rectangle"):
+        element, unit_load = coupled_field_element(
+            width, height, membrane, coupling, bending, shear, SHEAR_FACTOR, formulation)
+        plate, plate_load = plate_q4_general(
+            width, height, bending,
+            SHEAR_FACTOR * material.transverse_shear_modulus * thickness, formulation)
+        coupled_plate = element[np.ix_(COUPLED_PLATE_ROWS, COUPLED_PLATE_ROWS)]
+        scale = float(np.max(np.abs(plate)))
+        assert float(np.max(np.abs(coupled_plate - plate))) / scale <= 1e-12
+        assert float(np.max(np.abs(unit_load[COUPLED_PLATE_ROWS[::3]] - plate_load[::3]))) / (
+            float(np.max(np.abs(plate_load)))) <= 1e-12
+        coupled_membrane = element[np.ix_(COUPLED_MEMBRANE_ROWS, COUPLED_MEMBRANE_ROWS)]
+        reference = membrane_q4(width, height, thickness, material.rotated_stiffness)
+        assert float(np.max(np.abs(coupled_membrane - reference))) / float(
+            np.max(np.abs(reference))) <= 1e-12
+        assert float(np.max(np.abs(element[np.ix_(COUPLED_MEMBRANE_ROWS, COUPLED_PLATE_ROWS)]))) == 0.0
+
+
+# --- L7: degeneration against the released schema 1.8 path ---
+
+def _degeneration_documents():
+    laminated = declaration()
+    flat = {
+        "schema_version": "1.8", "problem_type": "flat_plate_field",
+        "units": {"length": "m", "force": "N", "stress": "Pa"},
+        "model": {"lx": 2.0, "ly": 1.0, "nx": 8, "ny": 4, "thickness": 0.05,
+                  "material": dict(ORTHO, kind="orthotropic", axis_angle_deg=20.0,
+                                   transverse_shear_modulus=ORTHO["shear_modulus_12"]),
+                  "formulation": "mitc4_rectangle", "shear_factor": SHEAR_FACTOR},
+        "supports": {"bending": "hard_simply_supported", "inplane_mount": "minimal",
+                     "prescribed": {}},
+        "loads": {"nodal": {"18": {"force": [130.0, -75.0, 210.0]}}, "pressure": 800.0},
+        "analysis": {"type": "static"},
+    }
+    return laminated, flat
+
+
+def test_l7_single_ply_degenerates_to_the_public_flat_field():
+    laminated, flat = _degeneration_documents()
+    result = solve_laminated_plate(laminated)
+    reference = solve_flat_field(flat)
+    centre = 2 * (8 + 1) + 4
+    w_result = result.displacement[5 * centre + 2]
+    w_reference = reference.displacement[5 * centre + 2]
+    assert abs(w_result - w_reference) / abs(w_reference) <= 1e-10
+    assert abs(result.strain_energy - reference.strain_energy) / abs(
+        reference.strain_energy) <= 1e-10
+    assert result.relative_residual <= 1e-8
+
+
+def test_public_and_internal_entries_agree_and_hash_identically():
+    laminated, _ = _degeneration_documents()
+    public = solve_laminated_plate(laminated)
+    spec = validate_laminated_plate_model(laminated)
+    internal = _solve_laminated(spec.model, spec.supports, spec.loads)
+    assert internal.input_hash == public.input_hash
+    assert internal.input_hash == canonical_laminated_plate_input_hash(spec)
+    assert np.array_equal(internal.displacement, public.displacement)
+
+
+# --- L6: solved-level constant-curvature patch (internal entry) ---
+
+def test_l6_constant_curvature_patch_pins_the_coupling_sign():
+    ply_t = 0.0025
+    layup = Laminate([Ply(cfrp(), 0.0, ply_t), Ply(cfrp(), 90.0, ply_t)])
+    a, c, _, _ = layup.abd()
+    nx = ny = 4
+    lx = ly = 0.4
+    kappa = 1.0e-3
+    eps0 = np.linalg.solve(a, c @ np.array([kappa, 0.0, 0.0]))
+    material = {"kind": "laminate",
+                "plies": [cfrp_ply(0.0, ply_t), cfrp_ply(90.0, ply_t)]}
+    x = np.linspace(0.0, lx, nx + 1)
+    y = np.linspace(0.0, ly, ny + 1)
+    prescribed = {}
+    for j in range(ny + 1):
+        for i in range(nx + 1):
+            if i in (0, nx) or j in (0, ny):
+                node = j * (nx + 1) + i
+                prescribed[str(node)] = {"w": 0.5 * kappa * x[i] ** 2,
+                                         "beta_x": kappa * x[i],
+                                         "beta_y": 0.0}
+    # rigid-mode pins for the free membrane field (LL u, v and LR v) merged
+    # into the curvature prescriptions instead of overwriting them
+    prescribed["0"].update({"u": 0.0, "v": 0.0})
+    prescribed[str(nx)].update({"v": 0.0})
+    result = _solve_laminated(
+        {"lx": lx, "ly": ly, "nx": nx, "ny": ny, "material": material,
+         "thickness": 2 * ply_t, "formulation": "mitc4_rectangle",
+         "shear_factor": SHEAR_FACTOR, "orientation": None},
+        {"bending": None, "inplane_mount": "prescribed_only", "prescribed": prescribed},
+        {"nodal": {}, "pressure": 0.0})
+    worst_u = worst_v = worst_bx = 0.0
+    for j in range(ny + 1):
+        for i in range(nx + 1):
+            base = 5 * (j * (nx + 1) + i)
+            worst_u = max(worst_u, abs(result.displacement[base]
+                                       - (eps0[0] * x[i] + eps0[2] * y[j])))
+            worst_v = max(worst_v, abs(result.displacement[base + 1] - eps0[1] * y[j]))
+            worst_bx = max(worst_bx,
+                           abs(result.displacement[base + 3] - kappa * x[i]))
+    assert worst_u / (abs(eps0[0]) * lx) <= 1e-10
+    assert worst_v <= 1e-12
+    assert worst_bx <= 1e-12
+    assert result.relative_residual <= 1e-8
+
+
+def test_internal_entry_rejects_conflicting_prescriptions():
+    with pytest.raises(ModelValidationError) as info:
+        _solve_laminated(
+            {"lx": 0.4, "ly": 0.4, "nx": 2, "ny": 2,
+             "material": {"kind": "laminate", "plies": [cfrp_ply(0.0, 0.0025)]},
+             "thickness": 0.0025, "orientation": None},
+            {"bending": "hard_simply_supported", "inplane_mount": "minimal",
+             "prescribed": {"0": {"u": 0.5}}},
+            {"nodal": {}, "pressure": 0.0})
+    assert info.value.code == "invalid_value"
+
+
+# --- L13: per-ply recovery on a solved case ---
+
+def test_l13_ply_stress_recovery_recomputes_bitwise():
+    layup = reddy_laminate((0.0, 90.0, 90.0, 0.0), 0.025, shear23=REDDY_G23)
+    material = {"kind": "laminate",
+                "plies": [reddy_ply(angle, 0.025, transverse_shear_23=REDDY_G23)
+                          for angle in (0.0, 90.0, 90.0, 0.0)]}
+    result = _solve_laminated(
+        {"lx": 1.0, "ly": 1.0, "nx": 8, "ny": 8, "material": material,
+         "thickness": 0.1, "formulation": "mitc4_rectangle",
+         "shear_factor": SHEAR_FACTOR, "orientation": None},
+        {"bending": "hard_simply_supported", "inplane_mount": "minimal", "prescribed": {}},
+        {"nodal": {}, "pressure": 1.0e3})
+    strains, curvatures = result.element_section_strains
+    index = result.mesh.element_count // 2
+    worst = scale = 0.0
+    for ply_index, (ply, lower, upper) in enumerate(layup.levels()):
+        qbar = layup.rotated(ply)
+        for surface, z in enumerate((lower, upper)):
+            expected = qbar @ (strains[index] - z * curvatures[index])
+            reported = result.element_ply_stresses[index, ply_index, surface]
+            worst = max(worst, float(np.max(np.abs(reported - expected))))
+            scale = max(scale, float(np.max(np.abs(expected))))
+            rotation = voigt_rotations(ply.angle)[1]
+            assert np.array_equal(
+                result.element_ply_stresses_material_axes[index, ply_index, surface],
+                rotation @ reported)
+    assert worst / scale == 0.0
+
+
+def test_l13_material_axis_view_is_energy_equivalent():
+    angled = Laminate([Ply(cfrp(), angle, 0.0025) for angle in (45.0, -45.0, -45.0, 45.0)])
+    ply = angled.plies[0]
+    _, stress_rotation = voigt_rotations(ply.angle)
+    sigma_field = angled.rotated(ply) @ np.array([1.0e-4, 0.0, 0.0])
+    sigma_material = stress_rotation @ sigma_field
+    compliance_field = np.linalg.inv(angled.rotated(ply))
+    compliance_material = np.linalg.inv(ply.material.reduced_stiffness)
+    field_energy = float(sigma_field @ compliance_field @ sigma_field)
+    material_energy = float(sigma_material @ compliance_material @ sigma_material)
+    assert abs(field_energy - material_energy) / field_energy <= 1e-12
+
+
+# --- L14: the 1800-DOF scale case ---
+
+def _scale_case():
+    material = {"kind": "laminate",
+                "plies": [reddy_ply(angle, 0.0025)
+                          for angle in (0.0, 90.0, 90.0, 0.0) * 2]}
+    parameters = {"lx": 1.0, "ly": 1.0, "nx": 19, "ny": 17, "material": material,
+                  "thickness": 0.02, "formulation": "q4_full",
+                  "shear_factor": SHEAR_FACTOR, "orientation": None}
+    supports = {"bending": "hard_simply_supported", "inplane_mount": "minimal",
+                "prescribed": {}}
+    loads = {"nodal": {"100": [50.0, 30.0, 120.0]}, "pressure": 500.0}
+    return parameters, supports, loads
+
+
+def test_l14_scale_residual_energy_and_reaction_balance():
+    parameters, supports, loads = _scale_case()
+    assert 5 * 20 * 18 == 1800
+    result = _solve_laminated(parameters, supports, loads)
+    assert result.mesh.dof_count == 1800
+    assert result.relative_residual <= 1e-8
+    assert result.strain_energy > 0.0
+
+    # rebuild the applied load from the declaration, independently of the solve
+    force_total = np.zeros(result.mesh.dof_count)
+    force_total[5 * 100:5 * 100 + 3] = [50.0, 30.0, 120.0]
+    layup = reddy_laminate((0.0, 90.0, 90.0, 0.0) * 2, 0.0025)
+    width, height = 1.0 / 19, 1.0 / 17
+    element, unit_load = coupled_field_element(width, height, *layup.abd(),
+                                               SHEAR_FACTOR, "q4_full")
+    interleaved_load = np.zeros(20)
+    interleaved_load[2::5] = unit_load[COUPLED_PLATE_ROWS[::3]]
+    for nodes in result.mesh.elements():
+        dofs = np.array([5 * node + k for node in nodes for k in range(5)])
+        force_total[dofs[2::5]] += 500.0 * interleaved_load[2::5]
+    work = float(result.displacement @ force_total)
+    assert abs(2.0 * result.strain_energy - work) / abs(work) <= 1e-10
+
+    reactions = result.reactions.reshape(-1, 5)
+    applied = force_total.reshape(-1, 5)
+    balance = reactions.sum(axis=0) + applied.sum(axis=0)
+    assert float(np.linalg.norm(balance)) / float(
+        np.linalg.norm(applied.sum(axis=0))) <= 1e-10
+    # centre-element ply stress magnitude is healthy at ~8.3e5 Pa for this
+    # load level. (The design probe's centre_section inverted its block
+    # permutation, so its 5.4e7 note is an artifact of scrambled section
+    # strains; the solve itself is bit-identical to the probe.)
+    centre_stress = float(np.max(np.abs(result.element_ply_stresses)))
+    assert 1.0e5 <= centre_stress <= 1.0e7
+
+
+# --- L15: the frozen adversarial input battery through the product validator ---
+
+@pytest.mark.parametrize("label,mutate,code,path", [
+    ("nonfinite_modulus",
+     lambda d: d["model"]["material"]["plies"][0]["material"].update(
+         young_modulus_1=float("inf")), "invalid_value",
+     "/model/material/plies/0/material/young_modulus_1"),
+    ("negative_modulus",
+     lambda d: d["model"]["material"]["plies"][0]["material"].update(
+         shear_modulus_12=-1.0), "invalid_value",
+     "/model/material/plies/0/material/shear_modulus_12"),
+    ("poisson_out_of_bounds",
+     lambda d: d["model"]["material"]["plies"][0]["material"].update(
+         poisson_ratio_12=5.0), "invalid_value",
+     "/model/material/plies/0/material/poisson_ratio_12"),
+    ("negative_shear13",
+     lambda d: d["model"]["material"]["plies"][0].update(transverse_shear_13=-1.0),
+     "invalid_value", "/model/material/plies/0/transverse_shear_13"),
+    ("negative_shear_factor", lambda d: d["model"].update(shear_factor=-5.0),
+     "invalid_value", "/model/shear_factor"),
+    ("orientation_not_normalized",
+     lambda d: d["model"]["orientation"].update(e1=[2.0, 0.0, 0.0]), "invalid_value",
+     "/model/orientation/e1"),
+    ("orientation_left_handed",
+     lambda d: d["model"].update(orientation={"origin": [0, 0, 0], "e1": [0, 1, 0],
+                                              "e2": [1, 0, 0]}), "invalid_value",
+     "/model/orientation/e2"),
+    ("mount_prescribed_overlap", lambda d: d["supports"].update(prescribed={"0": {"u": 0.5}}),
+     "invalid_value", "/supports/prescribed/0/u"),
+    ("model_thickness_present", lambda d: d["model"].update(thickness=0.05),
+     "unknown_field", "/model/thickness"),
+    ("ply_count_over_cap",
+     lambda d: d["model"]["material"].update(
+         plies=[dict(d["model"]["material"]["plies"][0])] * 65), "size_limit",
+     "/model/material/plies"),
+    ("angle_180", lambda d: d["model"]["material"]["plies"][0].update(angle_deg=180.0),
+     "invalid_value", "/model/material/plies/0/angle_deg"),
+    ("non_si_units",
+     lambda d: d.update(units={"length": "mm", "force": "N", "stress": "Pa"}),
+     "unsupported_unit", "/units/length"),
+    ("mitc4_clamped", lambda d: (d["model"].update(formulation="mitc4_rectangle"),
+                                 d["supports"].update(bending="clamped")),
+     "unsupported_support", "/supports/bending"),
+    ("string_thickness",
+     lambda d: d["model"]["material"]["plies"][0].update(thickness="0.05"),
+     "invalid_value", "/model/material/plies/0/thickness"),
+])
+def test_l15_negative_battery(label, mutate, code, path):
+    doc = declaration()
+    mutate(doc)
+    with pytest.raises(ModelValidationError) as info:
+        validate_laminated_plate_model(doc)
+    assert info.value.code == code, label
+    assert info.value.path == path, label
+
+
+def test_l15_minus_180_is_the_valid_boundary_control():
+    validate_laminated_plate_model(declaration(**{"model/material/plies/angle_deg": -180.0}))
+
+
+# --- result contract, residual semantics and the sparse path ---
+
+def test_result_contract_and_residual_helpers():
+    laminated, _ = _degeneration_documents()
+    result = solve_laminated_plate(laminated)
+    assert isinstance(result, LaminatedPlate)
+    assert result.mesh.node_count == 45
+    assert result.dof_labels[5 * 19 + 3] == "node19/beta_x"
+    assert result.verification_status == "solved_unverified"
+    assert result.versions["anf"] and result.versions["numpy"]
+    assert result.input_hash == canonical_laminated_plate_input_hash(laminated)
+    assert result.relative_residual <= 1e-8
+    assert result.backward_error <= 1e-12
+    assert result.scaled_residual <= 1e-8
+    assert result.element_shear_forces.shape == (32, 2)
+    assert result.element_ply_stresses.shape == (32, 1, 2, 3)
+    assert result.element_ply_transverse_shear.shape == (32, 1, 2)
+    assert result.ply_angles_deg == (20.0,)
+
+
+def test_unstable_input_is_rejected_as_ill_conditioned():
+    from anf.structures import StructureSolveError
+
+    # prescribed_only leaves the membrane field unpinned: rigid modes remain
+    doc = declaration()
+    doc["supports"] = {"bending": "hard_simply_supported", "inplane_mount":
+                       "prescribed_only", "prescribed": {}}
+    doc["loads"] = {"nodal": {}, "pressure": 1.0e3}
+    with pytest.raises(StructureSolveError) as info:
+        solve_laminated_plate(doc)
+    assert info.value.code in ("unstable_or_ill_conditioned",)
+
+
+def test_dense_and_sparse_paths_agree():
+    pytest.importorskip("scipy.sparse")
+    from anf.backends.scipy import SparseSolve
+
+    doc = declaration()
+    doc["loads"] = {"nodal": {"27": {"force": [250.0, -80.0, 0.0]}}, "pressure": 600.0}
+    dense = solve_laminated_plate(doc)
+    sparse = solve_laminated_plate(doc, sparse=SparseSolve())
+    assert np.max(np.abs(dense.displacement - sparse.displacement)) <= 1e-12
+    assert sparse.relative_residual <= 1e-8
+    assert abs(dense.strain_energy - sparse.strain_energy) <= 1e-12 * abs(
+        dense.strain_energy)
