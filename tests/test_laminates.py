@@ -1,0 +1,485 @@
+"""ANF-016 PR B: the laminate material layer, ABD assembly and schema 1.9.
+
+The anchors follow the accepted design record with the thresholds frozen in its
+section 10: L1 degeneration and the two summation-form identities, L2 reversal
+and symmetry of the coupling matrix with typed cross-ply formulas, L4 the
+transverse-shear rotation, and L5 the section coupling closed forms. The
+material negatives cover the ply/layup API and the schema 1.9 input rules.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from anf.laminates import Laminate, Ply, laminate_abd, ply_transverse_shear
+from anf.materials import PlaneStressMaterial, rotated_stiffness, voigt_rotations
+from anf.model import (
+    ModelValidationError,
+    canonical_laminated_plate_input_hash,
+    validate_flat_field_model,
+    validate_laminated_plate_model,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+
+ORTHO = {"young_modulus_1": 140e9, "young_modulus_2": 9e9,
+         "poisson_ratio_12": 0.3, "shear_modulus_12": 4.6e9}
+ISO = {"young_modulus": 210e9, "poisson_ratio": 0.3}
+G13_SEP, G23_SEP = 3.0e9, 1.5e9
+SHEAR_FACTOR = 5.0 / 6.0
+
+
+def cfrp():
+    return PlaneStressMaterial(**ORTHO)
+
+
+def reddy():
+    # Reddy (1986) CR-3955 "Material 1" scaled by E2 = 1e9 Pa; a frozen
+    # numerical example of the design record, not a material promise.
+    return PlaneStressMaterial(25.0e9, 1.0e9, 0.25, 0.5e9)
+
+
+def isotropic():
+    return PlaneStressMaterial.isotropic(210e9, 0.3)
+
+
+def matrix_relative(matrix, reference):
+    scale = float(np.max(np.abs(reference))) if reference.size else 0.0
+    diff = float(np.max(np.abs(matrix - reference)))
+    if scale == 0.0:
+        return 0.0 if diff == 0.0 else math.inf
+    return diff / scale
+
+
+def ply_block(kind="orthotropic", **overrides):
+    block = dict(ORTHO if kind == "orthotropic" else ISO, kind=kind)
+    block.update(overrides)
+    return block
+
+
+# ---------------------------------------------------------------------------
+# L1: single-ply degeneration and the two summation-form identities
+# ---------------------------------------------------------------------------
+
+def test_l1_single_ply_degeneration_is_bitwise():
+    thickness = 0.05
+    single = Laminate([Ply(isotropic(), 0.0, thickness)])
+    membrane, coupling, bending, _ = single.abd()
+    qbar = isotropic().rotated_stiffness
+    assert matrix_relative(membrane, thickness * qbar) == 0.0
+    assert float(np.max(np.abs(coupling))) == 0.0
+    assert matrix_relative(bending, thickness ** 3 / 12.0 * qbar) == 0.0
+
+
+def test_l1_summation_forms_agree_bitwise_on_a_single_ply():
+    single = Laminate([Ply(isotropic(), 0.0, 0.05)])
+    a, c, d, _ = single.abd()
+    fa, fc, fd = single.abd_cubic()
+    assert matrix_relative(a, fa) == 0.0
+    assert matrix_relative(c, fc) == 0.0
+    assert matrix_relative(d, fd) == 0.0
+
+
+def test_l1_summation_forms_agree_on_a_mixed_four_ply_layup():
+    mixed = Laminate([Ply(cfrp(), 10.0, 0.0006),
+                      Ply(cfrp(), -25.0, 0.0004),
+                      Ply(isotropic(), 40.0, 0.0005),
+                      Ply(cfrp(), 70.0, 0.0003)])
+    a, c, d, _ = mixed.abd()
+    fa, fc, fd = mixed.abd_cubic()
+    assert matrix_relative(a, fa) <= 1e-15
+    assert matrix_relative(c, fc) <= 1e-15
+    assert matrix_relative(d, fd) <= 1e-15
+
+
+def test_laminate_abd_delegates_and_reports_levels():
+    layup = Laminate([Ply(cfrp(), 0.0, 0.0025), Ply(cfrp(), 90.0, 0.0025)])
+    for left, right in zip(laminate_abd(layup), layup.abd()):
+        assert np.array_equal(left, right)
+    assert layup.thickness == 0.005
+    levels = list(layup.levels())
+    assert [round(level[1], 15) for level in levels] == [-0.0025, 0.0]
+    assert [round(level[2], 15) for level in levels] == [0.0, 0.0025]
+
+
+# ---------------------------------------------------------------------------
+# L2: reversal, symmetry and typed cross-ply formulas
+# ---------------------------------------------------------------------------
+
+def test_l2_reversal_negates_c_exactly_and_symmetry_cancels_it():
+    ply_t = 0.0025
+    layup = Laminate([Ply(cfrp(), 0.0, ply_t), Ply(cfrp(), 90.0, ply_t)])
+    reversed_layup = Laminate([Ply(cfrp(), 90.0, ply_t), Ply(cfrp(), 0.0, ply_t)])
+    a, c, d, _ = layup.abd()
+    ra, rc, rd, _ = reversed_layup.abd()
+    assert float(np.max(np.abs(c + rc))) == 0.0
+    assert matrix_relative(a, ra) == 0.0
+    assert matrix_relative(d, rd) == 0.0
+    symmetric = Laminate([Ply(cfrp(), angle, ply_t) for angle in (0.0, 90.0, 90.0, 0.0)])
+    assert float(np.max(np.abs(symmetric.abd()[1]))) == 0.0
+
+
+def test_l2_q90_swap_identity_against_the_rotation():
+    material = cfrp()
+    q_raw = material.reduced_stiffness
+    q90_typed = np.array([
+        [q_raw[1, 1], q_raw[0, 1], 0.0],
+        [q_raw[0, 1], q_raw[0, 0], 0.0],
+        [0.0, 0.0, q_raw[2, 2]],
+    ])
+    q90_rotation = rotated_stiffness(material.reduced_stiffness, math.pi / 2)
+    assert matrix_relative(q90_typed, q90_rotation) <= 1e-12
+
+
+def test_l2_typed_crossply_abd():
+    material = cfrp()
+    q0 = rotated_stiffness(material.reduced_stiffness, 0.0)
+    q_raw = material.reduced_stiffness
+    q90_typed = np.array([
+        [q_raw[1, 1], q_raw[0, 1], 0.0],
+        [q_raw[0, 1], q_raw[0, 0], 0.0],
+        [0.0, 0.0, q_raw[2, 2]],
+    ])
+    ply_t = 0.0025
+    layup = Laminate([Ply(material, 0.0, ply_t), Ply(material, 90.0, ply_t)])
+    a, c, d, _ = layup.abd()
+    typed_a = (q0 + q90_typed) * ply_t
+    typed_c = (q90_typed - q0) * ply_t ** 2 / 2.0
+    typed_d = (q0 + q90_typed) * (2 * ply_t) ** 3 / 24.0
+    assert matrix_relative(a, typed_a) <= 1e-12
+    assert matrix_relative(c, typed_c) <= 1e-12
+    assert matrix_relative(d, typed_d) <= 1e-12
+
+
+def test_l2_quasi_isotropic_identities():
+    material = cfrp()
+    ply_t = 0.0025
+    stack = [0.0, 45.0, 90.0, -45.0]
+    quasi = Laminate([Ply(material, angle, ply_t) for angle in stack]
+                     + [Ply(material, angle, ply_t) for angle in reversed(stack)])
+    a, c, _, _ = quasi.abd()
+    assert abs(a[0, 0] - a[1, 1]) / a[0, 0] <= 1e-12
+    assert max(abs(a[0, 2]), abs(a[1, 2])) / a[0, 0] <= 1e-12
+    assert float(np.max(np.abs(c))) / max(a[0, 0], a[1, 1]) <= 1e-12
+
+
+# ---------------------------------------------------------------------------
+# L4: the transverse-shear rotation
+# ---------------------------------------------------------------------------
+
+def test_l4_transverse_shear_rotation_matches_typed_components():
+    ply = Ply(cfrp(), 30.0, 0.0025, shear13=G13_SEP, shear23=G23_SEP)
+    cosine, sine = math.cos(ply.angle), math.sin(ply.angle)
+    g13, g23 = ply.shear13, ply.shear23
+    typed = np.array([
+        [g13 * cosine * cosine + g23 * sine * sine, (g13 - g23) * sine * cosine],
+        [(g13 - g23) * sine * cosine, g23 * cosine * cosine + g13 * sine * sine],
+    ])
+    assert matrix_relative(typed, ply_transverse_shear(ply)) == 0.0
+
+
+def test_l4_shear_integral_equals_the_ply_contributions():
+    ply_t = 0.0025
+    layup = Laminate([Ply(cfrp(), angle, ply_t) for angle in (0.0, 90.0, 90.0, 0.0)])
+    _, _, _, shear = layup.abd()
+    assembled = sum(ply_transverse_shear(ply) * ply.thickness for ply in layup.plies)
+    assert np.array_equal(shear, assembled)
+
+
+def test_ply_transverse_shear_defaults_to_g12():
+    ply = Ply(cfrp(), 0.0, 0.0025)
+    assert ply.shear13 == ORTHO["shear_modulus_12"]
+    assert ply.shear23 == ORTHO["shear_modulus_12"]
+    assert np.array_equal(ply_transverse_shear(ply),
+                          ORTHO["shear_modulus_12"] * np.eye(2))
+
+
+# ---------------------------------------------------------------------------
+# L5: section coupling closed forms and the ply sums
+# ---------------------------------------------------------------------------
+
+def test_l5_cramer_coupling_closed_forms():
+    ply_t = 0.0025
+    layup = Laminate([Ply(cfrp(), 0.0, ply_t), Ply(cfrp(), 90.0, ply_t)])
+    a, c, d, _ = layup.abd()
+
+    kappa = np.array([1.0e-3, 0.0, 0.0])
+    eps0 = np.linalg.solve(a, c @ kappa)          # N = 0 under prescribed kappa
+    a11, a12, a22 = a[0, 0], a[0, 1], a[1, 1]
+    rhs = np.array([c[0, 0], c[1, 0]]) * kappa[0]
+    typed = (rhs[0] * a22 - rhs[1] * a12) / (a11 * a22 - a12 * a12)
+    assert abs(eps0[0] - typed) == 0.0
+
+    eps = np.array([1.0e-4, 0.0, 0.0])
+    curvature = np.linalg.solve(d, c.T @ eps)     # M = 0 under prescribed strain
+    det_d = d[0, 0] * d[1, 1] - d[0, 1] ** 2
+    typed_kappa = (d[1, 1] * (c[0, 0] * eps[0]) - d[0, 1] * (c[1, 0] * eps[0])) / det_d
+    assert abs(curvature[0] - typed_kappa) / abs(typed_kappa) <= 1e-12
+
+
+def test_l5_ply_sums_reproduce_the_section_resultants():
+    ply_t = 0.0025
+    layup = Laminate([Ply(cfrp(), 0.0, ply_t), Ply(cfrp(), 90.0, ply_t)])
+    a, c, d, _ = layup.abd()
+
+    # sigma is linear in z inside a ply, so the exact ply integral of sigma*z
+    # carries the within-ply t^3/12 term; a midpoint sum alone is incomplete.
+    strain_case = np.array([1.0e-4, 0.0, 0.0])
+    zero = np.zeros(3)
+    integrated_n = np.zeros(3)
+    integrated_m = np.zeros(3)
+    for ply, lower, upper in layup.levels():
+        qbar = layup.rotated(ply)
+        centre = 0.5 * (lower + upper)
+        thickness = upper - lower
+        integrated_n += qbar @ (strain_case - centre * zero) * thickness
+        integrated_m += (qbar @ (strain_case - centre * zero) * centre * thickness
+                         - qbar @ zero * thickness ** 3 / 12.0)
+    assert matrix_relative(a @ strain_case, integrated_n) <= 1e-12
+    assert matrix_relative(c @ strain_case, integrated_m) <= 1e-12
+
+    curvature_case = np.array([1.0e-3, 0.0, 0.0])
+    eps0 = np.linalg.solve(a, c @ curvature_case)  # the N = 0 strain state
+    integrated_n = np.zeros(3)
+    integrated_m = np.zeros(3)
+    for ply, lower, upper in layup.levels():
+        qbar = layup.rotated(ply)
+        centre = 0.5 * (lower + upper)
+        thickness = upper - lower
+        integrated_n += qbar @ (eps0 - centre * curvature_case) * thickness
+        integrated_m += (qbar @ (eps0 - centre * curvature_case) * centre * thickness
+                         - qbar @ curvature_case * thickness ** 3 / 12.0)
+    assert float(np.max(np.abs(integrated_n))) <= 1e-12   # N = 0 residual, N/m
+    assert matrix_relative(c @ eps0 - d @ curvature_case, integrated_m) <= 1e-12
+    # the kappa-conjugate moment is exactly the negative of the z-integral
+    kappa_conjugate = -c @ eps0 + d @ curvature_case
+    assert float(np.max(np.abs(kappa_conjugate + integrated_m))) <= 1e-12
+
+
+# ---------------------------------------------------------------------------
+# Ply/layup API negatives
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("kwargs", [
+    {"thickness": 0.0}, {"thickness": -0.001}, {"thickness": float("nan")},
+    {"thickness": float("inf")}, {"thickness": "0.0025"}, {"thickness": True},
+    {"shear13": 0.0}, {"shear13": -1.0}, {"shear13": float("nan")},
+    {"shear23": -1.0}, {"shear23": float("inf")},
+    {"angle_deg": 180.0}, {"angle_deg": -180.0001}, {"angle_deg": float("nan")},
+    {"angle_deg": float("inf")}, {"angle_deg": "45"},
+])
+def test_ply_rejects_invalid_input(kwargs):
+    with pytest.raises(ValueError):
+        Ply(cfrp(), **{"angle_deg": 0.0, "thickness": 0.0025, **kwargs})
+
+
+def test_ply_accepts_the_minus_180_boundary():
+    ply = Ply(cfrp(), -180.0, 0.0025)
+    assert ply.angle_deg == -180.0
+
+
+def test_ply_accepts_the_boundary_and_integer_angle():
+    assert Ply(cfrp(), 0, 0.0025).angle == 0.0
+
+
+@pytest.mark.parametrize("count", [0, 65])
+def test_laminate_rejects_out_of_cap_ply_counts(count):
+    with pytest.raises(ValueError):
+        Laminate([Ply(cfrp(), 0.0, 0.0025)] * count)
+
+
+def test_laminate_accepts_the_64_ply_cap():
+    layup = Laminate([Ply(cfrp(), 0.0, 0.0001)] * 64)
+    assert len(layup.plies) == 64
+    assert layup.thickness == pytest.approx(0.0064)
+
+
+# ---------------------------------------------------------------------------
+# Schema 1.9 declarations
+# ---------------------------------------------------------------------------
+
+def declaration(**overrides):
+    doc = {
+        "schema_version": "1.9",
+        "problem_type": "laminated_plate",
+        "units": {"length": "m", "force": "N", "stress": "Pa"},
+        "model": {
+            "lx": 2.0, "ly": 1.0, "nx": 8, "ny": 4,
+            "material": {"kind": "laminate",
+                         "plies": [{"angle_deg": 20.0, "thickness": 0.05,
+                                    "material": ply_block()}]},
+            "formulation": "mitc4_rectangle",
+            "shear_factor": SHEAR_FACTOR,
+            "orientation": {"origin": [0, 0, 0], "e1": [1, 0, 0], "e2": [0, 1, 0]},
+        },
+        "supports": {"bending": "hard_simply_supported", "inplane_mount": "minimal",
+                     "prescribed": {}},
+        "loads": {"nodal": {"18": {"force": [130.0, -75.0, 210.0]}}, "pressure": 800.0},
+        "analysis": {"type": "static"},
+    }
+    for key, value in overrides.items():
+        section, _, field = key.partition("/")
+        if section == "model":
+            if field.startswith("material/plies/"):
+                doc["model"]["material"]["plies"][0][field.split("/", 2)[2]] = value
+            else:
+                doc["model"][field] = value
+        else:
+            doc[section][field] = value
+    return doc
+
+
+def test_laminated_declaration_normalizes_and_hashes():
+    spec = validate_laminated_plate_model(declaration())
+    assert spec.schema_version == "1.9"
+    assert spec.problem_type == "laminated_plate"
+    assert spec.model["thickness"] == 0.05          # derived, not an input field
+    ply = spec.model["material"]["plies"][0]
+    assert ply["transverse_shear_13"] == ORTHO["shear_modulus_12"]
+    assert ply["transverse_shear_23"] == ORTHO["shear_modulus_12"]
+    assert ply["material"]["kind"] == "orthotropic"
+    digest = canonical_laminated_plate_input_hash(declaration())
+    assert digest == canonical_laminated_plate_input_hash(declaration())
+    assert len(digest) == 64
+
+
+def test_laminated_hash_is_sensitive_to_every_ply_parameter():
+    base = canonical_laminated_plate_input_hash(declaration())
+    variants = [
+        declaration(**{"model/material/plies/angle_deg": 21.0}),
+        declaration(**{"model/material/plies/thickness": 0.051}),
+        declaration(**{"model/material/plies/material": ply_block(shear_modulus_12=4.7e9)}),
+        declaration(**{"model/material/plies/transverse_shear_13": 3.0e9}),
+    ]
+    assert all(canonical_laminated_plate_input_hash(doc) != base for doc in variants)
+
+
+def test_laminated_defaults_the_formulation_and_shear_factor():
+    doc = declaration()
+    del doc["model"]["formulation"]
+    del doc["model"]["shear_factor"]
+    spec = validate_laminated_plate_model(doc)
+    assert spec.model["formulation"] == "q4_full"
+    assert spec.model["shear_factor"] == 5 / 6
+
+
+def test_schema_18_rejects_a_laminate_material():
+    # LM3: schema 1.8 keeps a homogeneous material domain; a laminate stack is
+    # only expressible through schema 1.9's coupled element.
+    doc = {
+        "schema_version": "1.8", "problem_type": "flat_plate_field",
+        "units": {"length": "m", "force": "N", "stress": "Pa"},
+        "model": {"lx": 2.0, "ly": 1.0, "thickness": 0.05, "nx": 8, "ny": 4,
+                  "material": {"kind": "laminate", "plies": []}},
+        "supports": {"bending": "hard_simply_supported", "inplane_mount": "minimal"},
+        "loads": {"nodal": {}, "pressure": 0.0},
+        "analysis": {"type": "static"},
+    }
+    with pytest.raises(ModelValidationError) as info:
+        validate_flat_field_model(doc)
+    assert info.value.code == "unsupported_material"
+
+
+@pytest.mark.parametrize("label,mutate,code,path", [
+    ("schema", lambda d: d.update(schema_version="1.8"), "unsupported_schema", "/schema_version"),
+    ("problem", lambda d: d.update(problem_type="flat_plate_field"), "unsupported_problem",
+     "/problem_type"),
+    ("analysis", lambda d: d["analysis"].update(type="modal"), "unsupported_analysis",
+     "/analysis/type"),
+    ("units", lambda d: d.update(units={"length": "mm", "force": "N", "stress": "Pa"}),
+     "unsupported_unit", "/units/length"),
+    ("lx", lambda d: d["model"].update(lx=-1.0), "invalid_value", "/model/lx"),
+    ("mesh", lambda d: d["model"].update(nx=1), "invalid_value", "/model/nx"),
+    ("size_limit", lambda d: d["model"].update(nx=41, ny=8), "size_limit", "/model"),
+    ("model_thickness", lambda d: d["model"].update(thickness=0.05), "unknown_field",
+     "/model/thickness"),
+    ("material_kind", lambda d: d["model"]["material"].update(kind="orthotropic"),
+     "unsupported_material", "/model/material/kind"),
+    ("ply_count_zero", lambda d: d["model"]["material"].update(plies=[]), "invalid_value",
+     "/model/material/plies"),
+    ("ply_count_cap", lambda d: d["model"]["material"].update(
+        plies=[{"angle_deg": 0.0, "thickness": 0.001, "material": ply_block()}] * 65),
+     "size_limit", "/model/material/plies"),
+    ("ply_material_id", lambda d: d["model"]["material"]["plies"][0].update(material_id="m1"),
+     "unknown_field", "/model/material/plies/0/material_id"),
+    ("angle_180", lambda d: d["model"]["material"]["plies"][0].update(angle_deg=180.0),
+     "invalid_value", "/model/material/plies/0/angle_deg"),
+    ("angle_nonfinite", lambda d: d["model"]["material"]["plies"][0].update(
+        angle_deg=float("inf")), "invalid_value", "/model/material/plies/0/angle_deg"),
+    ("thickness_string", lambda d: d["model"]["material"]["plies"][0].update(thickness="0.05"),
+     "invalid_value", "/model/material/plies/0/thickness"),
+    ("thickness_negative", lambda d: d["model"]["material"]["plies"][0].update(thickness=-0.05),
+     "invalid_value", "/model/material/plies/0/thickness"),
+    ("shear13_negative",
+     lambda d: d["model"]["material"]["plies"][0].update(transverse_shear_13=-1.0),
+     "invalid_value", "/model/material/plies/0/transverse_shear_13"),
+    ("shear_factor", lambda d: d["model"].update(shear_factor=0.0), "invalid_value",
+     "/model/shear_factor"),
+    ("formulation", lambda d: d["model"].update(formulation="dkt"), "unsupported_formulation",
+     "/model/formulation"),
+    ("ply_kind", lambda d: d["model"]["material"]["plies"][0].update(
+        material={"kind": "transverse_isotropic"}), "unsupported_material",
+     "/model/material/plies/0/material/kind"),
+    ("ply_modulus_nonfinite", lambda d: d["model"]["material"]["plies"][0].update(
+        material=ply_block(young_modulus_1=float("inf"))), "invalid_value",
+     "/model/material/plies/0/material/young_modulus_1"),
+    ("ply_modulus_negative", lambda d: d["model"]["material"]["plies"][0].update(
+        material=ply_block(shear_modulus_12=-1.0)), "invalid_value",
+     "/model/material/plies/0/material/shear_modulus_12"),
+    ("ply_poisson", lambda d: d["model"]["material"]["plies"][0].update(
+        material=ply_block(poisson_ratio_12=5.0)), "invalid_value",
+     "/model/material/plies/0/material/poisson_ratio_12"),
+    ("isotropic_poisson", lambda d: d["model"]["material"]["plies"][0].update(
+        material=ply_block(kind="isotropic", poisson_ratio=1.5)), "invalid_value",
+     "/model/material/plies/0/material/poisson_ratio"),
+    ("orientation_norm", lambda d: d["model"]["orientation"].update(e1=[2.0, 0.0, 0.0]),
+     "invalid_value", "/model/orientation/e1"),
+    ("orientation_left_handed",
+     lambda d: d["model"].update(orientation={"origin": [0, 0, 0], "e1": [0, 1, 0],
+                                              "e2": [1, 0, 0]}),
+     "invalid_value", "/model/orientation/e2"),
+    ("mitc4_clamped", lambda d: d["supports"].update(bending="clamped"),
+     "unsupported_support", "/supports/bending"),
+    ("bending", lambda d: d["supports"].update(bending="free"), "unsupported_support",
+     "/supports/bending"),
+    ("mount", lambda d: d["supports"].update(inplane_mount="corner"), "unsupported_constraint",
+     "/supports/inplane_mount"),
+    ("overlap", lambda d: d["supports"].update(prescribed={"0": {"u": 0.5}}), "invalid_value",
+     "/supports/prescribed/0/u"),
+    ("pressure_nonfinite", lambda d: d["loads"].update(pressure=float("nan")), "invalid_value",
+     "/loads/pressure"),
+])
+def test_laminated_rejections(label, mutate, code, path):
+    doc = declaration()
+    mutate(doc)
+    with pytest.raises(ModelValidationError) as info:
+        validate_laminated_plate_model(doc)
+    assert info.value.code == code, label
+    assert info.value.path == path, label
+
+
+def test_laminated_accepts_the_minus_180_boundary_angle():
+    doc = declaration(**{"model/material/plies/angle_deg": -180.0})
+    spec = validate_laminated_plate_model(doc)
+    assert spec.model["material"]["plies"][0]["angle_deg"] == -180.0
+
+
+def test_schema_file_and_packaging_inventory():
+    schema_path = ROOT / "schemas" / "model-v1.9.json"
+    manifest_path = ROOT / "MANIFEST.in"
+    inventory_path = ROOT / ".github/workflows/release-files.json"
+    if not (schema_path.exists() and manifest_path.exists() and inventory_path.exists()):
+        pytest.skip("schemas and packaging inventory ship in the sdist only")
+    payload = json.loads(schema_path.read_text())
+    assert payload["properties"]["schema_version"]["const"] == "1.9"
+    assert payload["properties"]["problem_type"]["const"] == "laminated_plate"
+    assert "include schemas/model-v1.9.json" in manifest_path.read_text()
+    inventory = json.loads(inventory_path.read_text())
+    assert "schemas/model-v1.9.json" in inventory["source_distribution"]
+    assert "tests/test_laminates.py" in inventory["source_distribution"]
+    assert "anf/laminates.py" in inventory["package"]
