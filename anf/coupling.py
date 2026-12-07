@@ -31,6 +31,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from hashlib import sha256
 import math
 
 import numpy as np
@@ -50,12 +51,19 @@ from .fields import (
     _material,
     _scaled_residual,
     _stability_checked_solve,
+    _versions,
 )
-from .model import ModelValidationError, _flat_field_fixed
+from .model import (
+    ModelValidationError,
+    _flat_field_fixed,
+    canonical_stiffened_plate_input_hash,
+    validate_stiffened_plate_model,
+)
 from .sections import Section
 from .structures import StructureSolveError
+from .verification import _json
 
-__all__ = ["InterfaceReport"]
+__all__ = ["InterfaceReport", "StiffenedPlate", "assemble_coupled_structure"]
 
 DEFAULT_SHEAR_CORRECTION = 5.0 / 6.0
 
@@ -93,22 +101,60 @@ class InterfaceReport:
 
 
 @dataclass(frozen=True, slots=True)
-class _StiffenedSolution:
-    """Normalized-inputs coupled solve (the public entry validates first)."""
+class StiffenedPlate:
+    """In-memory result of the stiffened plate static analysis.
 
-    layout: FieldLayout
+    The plate side follows the schema 1.8 field semantics: ``displacement``
+    carries the fixed and prescribed values backfilled, ``reactions`` the
+    fixed rows of ``K u - f`` with zero free rows. The assembled coupled
+    matrix, the applied force vector and the free/fixed partition ride
+    along for interface inspection. ``recovery`` holds one
+    :class:`InterfaceReport` per rib. ``verification_status`` stays
+    ``solved_unverified``: the residual gates are numerical checks, not a
+    verification against an independent reference.
+    """
+
+    mesh: FieldLayout
     displacement: np.ndarray
     reactions: np.ndarray
-    force: np.ndarray
-    stiffness: np.ndarray
-    free: np.ndarray
-    fixed: np.ndarray
-    prescribed: np.ndarray
+    recovery: tuple
     strain_energy: float
     relative_residual: float
     backward_error: float
     scaled_residual: float
-    recovery: tuple
+    size: int
+    elements: np.ndarray
+    matrix: np.ndarray
+    force: np.ndarray
+    free: np.ndarray
+    fixed: np.ndarray
+    prescribed: np.ndarray
+    dof_labels: tuple
+    versions: dict
+    input_hash: str
+    verification_status: str = "solved_unverified"
+
+
+def _normalized_hash(parameters, supports, loads):
+    """SHA-256 of normalized inputs under the schema 1.10 projection."""
+    payload = {
+        "problem_type": "stiffened_plate",
+        "units": {"length": "m", "force": "N", "stress": "Pa"},
+        "model": _plain(parameters),
+        "supports": _plain(supports),
+        "loads": _plain(loads),
+        "analysis": {"type": "static"},
+        "projection": "anf.stiffened_plate.v1",
+    }
+    return sha256(_json(payload).encode("utf-8")).hexdigest()
+
+
+def _plain(value):
+    if isinstance(value, Mapping):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return list(value)
+    return value
 
 
 def _rib_members(parameters, rib):
@@ -273,18 +319,36 @@ def _solve_stiffened(parameters, supports, loads, *, input_hash=None):
     energy = float(displacement @ internal / 2.0)
     recovery = tuple(_recover_rib(rib, displacement) for rib in ribs)
 
-    return _StiffenedSolution(
-        layout=layout,
+    return StiffenedPlate(
+        mesh=layout,
         displacement=displacement,
         reactions=reactions,
-        force=force,
-        stiffness=stiffness,
-        free=free,
-        fixed=fixed,
-        prescribed=prescribed,
+        recovery=recovery,
         strain_energy=energy,
         relative_residual=residual,
         backward_error=backward,
         scaled_residual=scaled,
-        recovery=recovery,
+        size=size,
+        elements=elements,
+        matrix=stiffness,
+        force=force,
+        free=free,
+        fixed=fixed,
+        prescribed=prescribed,
+        dof_labels=layout.dof_labels(),
+        versions=_versions(),
+        input_hash=input_hash or _normalized_hash(parameters, supports, loads),
     )
+
+
+def assemble_coupled_structure(model):
+    """Solve a schema 1.10 stiffened plate declaration.
+
+    ``model`` is a validated declaration or a raw schema 1.10 document. The
+    entry validates first; the solve is the dense unscaled direct solve
+    behind the scaled-eigenvalue stability gate, with every rib condensed
+    exactly into the master basis.
+    """
+    spec = validate_stiffened_plate_model(model)
+    return _solve_stiffened(spec.model, spec.supports, spec.loads,
+                            input_hash=canonical_stiffened_plate_input_hash(spec))
