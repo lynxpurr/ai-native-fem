@@ -20,3 +20,4 @@ include schemas/model-v1.6.json
 include schemas/model-v1.7.json
 include schemas/model-v1.8.json
 include schemas/model-v1.9.json
+include schemas/model-v1.10.json
