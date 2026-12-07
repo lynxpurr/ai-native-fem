@@ -214,6 +214,13 @@ without it, and the service needs no extra.
   coupled membrane-bending element (`B != 0` supported). Python only, with an
   in-memory result, kappa-conjugate moments and per-ply surface stresses.
   [Laminated plates guide](docs/laminates.md)
+- **Stiffened plates.** Schema 1.10 `stiffened_plate`: eccentric beam ribs of
+  one direction (1..16) tied exactly to the coincident plate mesh nodes by
+  rigid-offset multi-point constraints (no penalty factors), all beam DOFs
+  eliminated by exact condensation, with the timoshenko rib theory as the
+  default and a per-rib interface recovery (beam displacement, member end
+  actions, tie force rows). Python only, with an in-memory result.
+  [Coupled plates guide](docs/coupling.md)
 - **Planar structures.** Linear elastic `truss2d` and Euler–Bernoulli
   `frame2d` members with nodal loads, uniform transverse member loads,
   prescribed supports, reactions and local member-end actions (schema 1.1).

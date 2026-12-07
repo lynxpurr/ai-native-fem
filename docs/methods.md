@@ -168,6 +168,24 @@ constitutive recoveries at the ply surfaces, and a laminate under schema 1.8
 is rejected so no declaration can lose the coupling matrix. See
 [Laminated plates](laminates.md).
 
+## Coupled stiffened plates
+
+`anf.coupling.assemble_coupled_structure` extends the flat composite field
+with 1..16 eccentric beam ribs of one direction (schema 1.10): each rib is a
+frame3d line at height `z = e` whose nodes coincide with the plate mesh
+nodes, tied by six exact rigid-offset rows per node - three arm translations
+(`u_B = u_P - e*beta_x_P` etc.), two in-plane rotation equalities, and the
+drilling stitch (the slope of the eccentric line, a forward difference with
+the last node positive-oriented backward). All beam DOFs are slaves and the
+assembly condenses exactly, `K_cond = K_plate + T^T K_beam T`: no penalty
+factor, no multiplier, and the zero-rib degeneration is bit-identical to
+the schema 1.8 path. The rib theory defaults to timoshenko (the
+independent (v, theta) pair absorbs the plate line shear `w,x - beta_x`;
+an euler rib records its mesh-refinement deviation). The result carries
+the per-rib interface recovery - beam displacement, member end actions
+and tie force rows - alongside the coupled matrix and partition. See
+[Coupled stiffened plates](coupling.md).
+
 ## Restrictions
 
 The plate model is limited to homogeneous isotropic, rectangular and
@@ -176,10 +194,13 @@ orthotropic plane-stress membrane on the same rectangle, limited to one
 coplanar rectangle, a homogeneous symmetric section, nodal forces, uniform
 pressure and prescribed displacements, with no artifact, CLI or MCP surface.
 The schema 1.9 laminated plate keeps the same rectangle, supports and loads
-with a constant-thickness ply stack (1..64 plies, one layup over the field),
+with a constant-thickness ply stack (..64 plies, one layup over the field),
 per-ply inline materials and a single scalar shear factor; interlaminar
 three-dimensional stress recovery, variable-thickness stacks and thermal or
-moisture loads are out of scope.
+moisture loads are out of scope. The schema 1.10 stiffened plate adds
+eccentric beam ribs of a single direction on the same rectangle (crossing
+directions and duplicate lines are rejected); beam-solid coupling, curved
+shells and multi-interface constraint DAGs stay out of scope.
 Planar models are limited to the documented node,
 member, support and load forms, with releases and springs only where declared.
 Spatial frames are limited to the schema 1.7 node, member, section, support,
