@@ -13,6 +13,7 @@ public entry and the Ritz reference anchors.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -22,9 +23,13 @@ from anf.assembly import DenseAssembly
 from anf.constraints import BEAM_DOFS_PER_NODE, MPCConstraint, RigidOffset
 from anf.coupling import (
     InterfaceReport,
+    StiffenedPlate,
+    _beam_global,
     _rib_geometry,
+    _rib_members,
     _solve_stiffened,
     _stiffened_layout,
+    assemble_coupled_structure,
 )
 from anf.fields import (
     DOFS,
@@ -35,6 +40,7 @@ from anf.fields import (
     _material,
     solve_flat_field,
 )
+from anf.materials import PlaneStressMaterial
 from anf.model import (
     ModelValidationError,
     canonical_stiffened_plate_input_hash,
@@ -225,7 +231,7 @@ def test_s4_condensed_solve_matches_the_lagrange_saddle_point():
     tie_free = np.zeros((n_beam, n_free))
     tie_free[:, positions] = tie.rows[:, free_mask]
     saddle = np.zeros((n_free + 2 * n_beam,) * 2)
-    saddle[:n_free, :n_free] = pure.stiffness[np.ix_(free, free)]
+    saddle[:n_free, :n_free] = pure.matrix[np.ix_(free, free)]
     saddle[n_free:n_free + n_beam, n_free:n_free + n_beam] = geometry.beam_global
     saddle[:n_free, n_free + n_beam:] = -tie_free.T
     saddle[n_free:n_free + n_beam, n_free + n_beam:] = np.eye(n_beam)
@@ -504,3 +510,432 @@ def test_schema_file_and_packaging_inventory():
     assert "tests/test_coupling.py" in inventory["source_distribution"]
     assert "anf/constraints.py" in inventory["package"]
     assert "anf/coupling.py" in inventory["package"]
+
+
+# ---------------------------------------------------------------------------
+# PR C: the public entry, the result contract and the parity
+# ---------------------------------------------------------------------------
+
+def test_result_contract_and_residual_helpers():
+    doc = declaration()
+    result = assemble_coupled_structure(doc)
+    assert isinstance(result, StiffenedPlate)
+    assert result.mesh.node_count == 169
+    assert result.size == result.mesh.dof_count == 845
+    assert result.dof_labels[5 * 84 + 3] == "node84/beta_x"
+    assert result.verification_status == "solved_unverified"
+    assert result.versions["anf"] and result.versions["numpy"]
+    assert result.input_hash == canonical_stiffened_plate_input_hash(doc)
+    assert len(result.recovery) == 1
+    assert result.recovery[0].tie_force.shape == (13, 6)
+    assert result.matrix.shape == (result.size,) * 2
+    assert result.elements.shape == (144, 4)
+    assert result.relative_residual <= 1e-8
+    assert result.backward_error <= 1e-14        # frozen 1.27e-18
+    assert result.scaled_residual <= 1e-8       # frozen 2.98e-12
+
+
+def test_public_and_internal_entries_agree_and_hash_identically():
+    doc = declaration()
+    spec = validate_stiffened_plate_model(doc)
+    internal = _solve_stiffened(spec.model, spec.supports, spec.loads)
+    public = assemble_coupled_structure(doc)
+    assert internal.input_hash == public.input_hash
+    assert internal.input_hash == canonical_stiffened_plate_input_hash(spec)
+    assert np.array_equal(internal.displacement, public.displacement)
+
+
+def test_unstable_input_is_rejected_as_ill_conditioned():
+    from anf.structures import StructureSolveError
+
+    # prescribed_only leaves the membrane field unpinned: rigid modes remain
+    doc = declaration()
+    doc["supports"] = {"bending": "hard_simply_supported", "inplane_mount":
+                       "prescribed_only", "prescribed": {}}
+    with pytest.raises(StructureSolveError) as info:
+        assemble_coupled_structure(doc)
+    assert info.value.code == "unstable_or_ill_conditioned"
+
+
+def test_the_coupled_assembly_is_bitwise_the_public_element_path():
+    # the coupled matrix assembles the public membrane/plate blocks and the
+    # public Frame3D member stiffness through the tie in the product's own
+    # accumulation order: no element is reimplemented
+    doc = declaration()
+    spec = validate_stiffened_plate_model(doc)
+    parameters = spec.model
+    material = _material(parameters["material"])
+    layout = _stiffened_layout(parameters)
+    _, _, _, _, membrane, plate, _ = _blocks(parameters, material)
+    matrix = np.zeros((layout.dof_count,) * 2)
+    for nodes in layout.elements():
+        membrane_dofs = np.array([DOFS_PER_NODE * node + k
+                                  for node in nodes for k in MEMBRANE_DOFS])
+        plate_dofs = np.array([DOFS_PER_NODE * node + k
+                               for node in nodes for k in PLATE_DOFS])
+        matrix[np.ix_(membrane_dofs, membrane_dofs)] += membrane
+        matrix[np.ix_(plate_dofs, plate_dofs)] += plate
+    for rib in parameters["stiffeners"]:
+        offset = RigidOffset(parameters["nx"], parameters["ny"], parameters["lx"],
+                             parameters["ly"], rib["axis"], rib["line"],
+                             rib["eccentricity"])
+        beam_global = _beam_global(_rib_members(parameters, rib),
+                                   offset.beam_node_count)
+        masters = offset.constraint.master_indices()
+        matrix[np.ix_(masters, masters)] += offset.constraint.condense(beam_global)
+    result = assemble_coupled_structure(doc)
+    assert np.array_equal(matrix, result.matrix)
+
+
+# ---------------------------------------------------------------------------
+# PR C: the coupled Navier-Galerkin (Ritz) reference and the FE anchors
+# ---------------------------------------------------------------------------
+#
+# The reference is a coupled FSDT Navier-Galerkin series with analytic 1D
+# integral tables, derived in the design record and validated against the
+# classic Kirchhoff SS-UDL centre coefficient BEFORE any FE anchor: it
+# shares no discretisation code with the element path. Anchor meshes past
+# the envelope caps (24x24 = 3125 DOFs) reach the solver through the
+# internal entry with hand-built normalized inputs, exactly as the record
+# requires.
+
+RITZ_M = RITZ_N = 29
+
+
+def _fundamental(k1, k2, length, st1, st2):
+    """Analytic 1D integral of basis products over [0, L]; arrays broadcast."""
+    if st1 == "s" and st2 == "s":
+        return length / 2.0 * (k1 == k2)
+    if st1 == "c" and st2 == "c":
+        both_zero = (k1 == 0) & (k2 == 0)
+        same_nonzero = (k1 == k2) & (k1 != 0)
+        return np.where(both_zero, length, np.where(same_nonzero, length / 2.0, 0.0))
+    ks = k1 if st1 == "s" else k2
+    kc = k2 if st1 == "s" else k1
+    first = (1.0 - np.cos((ks + kc) * math.pi)) / np.where(ks - kc != 0, ks + kc, 1)
+    diff = ks - kc
+    second = np.where(diff != 0, (1.0 - np.cos(diff * math.pi)) / np.where(
+        diff != 0, diff, 1), 0.0)
+    return length / (2.0 * math.pi) * (first + second)
+
+
+def _tab(raw1, kmax1, raw2, kmax2, d1, d2, length):
+    """Analytic 1D table of int b1^(d1)(k) b2^(d2)(k') dx over [0, L].
+
+    Raw basis 's' = sin(k pi x/L) for k = 1..kmax; 'c' = cos for k = 0..kmax.
+    Derivative amplitudes are analytic: s' = +(k pi/L) c, c' = -(k pi/L) s,
+    s'' = -(k pi/L)^2 s, c'' = -(k pi/L)^2 c (so k = 0 rows vanish).
+    """
+    def basis_ks(raw, kmax):
+        return np.arange(0, kmax + 1) if raw == "c" else np.arange(1, kmax + 1)
+
+    k1 = basis_ks(raw1, kmax1).reshape(-1, 1).astype(float)
+    k2 = basis_ks(raw2, kmax2).reshape(1, -1).astype(float)
+
+    def amp(k, d, raw):
+        if d == 0:
+            return np.ones_like(k)
+        if d == 1:
+            return (k * math.pi / length) * (1.0 if raw == "s" else -1.0)
+        return -(k * math.pi / length) ** 2 * np.ones_like(k)
+
+    a1 = amp(k1, d1, raw1)
+    a2 = amp(k2, d2, raw2)
+    st1 = raw1 if d1 % 2 == 0 else ("c" if raw1 == "s" else "s")
+    st2 = raw2 if d2 % 2 == 0 else ("c" if raw2 == "s" else "s")
+    table = _fundamental(np.broadcast_to(k1, (k1.shape[0], k2.shape[1])),
+                         np.broadcast_to(k2, (k1.shape[0], k2.shape[1])),
+                         length, st1, st2)
+    return a1 * table * a2
+
+
+def _ritz_solve(a, b, t, qbar, g_trans, shear_factor, y0, e, rib, pressure,
+                m_max, n_max, smeared=None):
+    """Coupled FSDT Navier-Galerkin solve with one eccentric x-line rib.
+
+    Series (essential BCs = the hard-simple + edge_fixed pattern):
+        w, u, v = sin(m pi x/a) sin(n pi y/b),   m, n >= 1
+        beta_x   = cos(m pi x/a) sin(n pi y/b), m >= 0, n >= 1
+        beta_y   = sin(m pi x/a) cos(n pi y/b), m >= 1, n >= 0
+    Rib terms (the continuum limit of the tie): axial EA*(d/dx (u - e
+    beta_x))^2, vertical EI_z*(d/dx beta_x)^2, torsion GJ*(d/dx beta_y)^2,
+    lateral EI_y*(d2/dx2 (v - e beta_y))^2 and rib shear kGA*(d/dx w -
+    beta_x)^2 on the line y0. ``smeared`` = 0.0 gives the pure no-rib plate
+    (the S0 classic anchor).
+    """
+    A3 = t * qbar
+    D3 = t ** 3 / 12.0 * qbar
+    if smeared is not None:
+        D3 = D3.copy()
+        D3[1, 1] += smeared
+    As = shear_factor * g_trans * t
+
+    nu_ = m_max * n_max
+    nbx = (m_max + 1) * n_max
+    nby = m_max * (n_max + 1)
+    size = 3 * nu_ + nbx + nby
+    iu, iv, iw = 0, nu_, 2 * nu_
+    ibx, iby = 3 * nu_, 3 * nu_ + nbx
+    K = np.zeros((size, size))
+    kron = np.kron
+    TX = lambda r1, d1, r2, d2: _tab(r1, m_max, r2, m_max, d1, d2, a)
+    TY = lambda r1, d1, r2, d2: _tab(r1, n_max, r2, n_max, d1, d2, b)
+    TXC = lambda d1, d2: _tab("c", m_max, "c", m_max, d1, d2, a)
+    TYC = lambda d1, d2: _tab("c", n_max, "c", n_max, d1, d2, b)
+    TXSC = lambda d1, d2: _tab("s", m_max, "c", m_max, d1, d2, a)
+    TXCS = lambda d1, d2: _tab("c", m_max, "s", m_max, d1, d2, a)
+    TYSC = lambda d1, d2: _tab("s", n_max, "c", n_max, d1, d2, b)
+    TYCS = lambda d1, d2: _tab("c", n_max, "s", n_max, d1, d2, b)
+
+    # ---- membrane: eps = [u,x, v,y, u,y + v,x] ----
+    K[iu:iu + nu_, iu:iu + nu_] += A3[0, 0] * kron(TX("s", 1, "s", 1), TY("s", 0, "s", 0)) \
+        + A3[2, 2] * kron(TX("s", 0, "s", 0), TY("s", 1, "s", 1))
+    K[iv:iv + nu_, iv:iv + nu_] += A3[1, 1] * kron(TX("s", 0, "s", 0), TY("s", 1, "s", 1)) \
+        + A3[2, 2] * kron(TX("s", 1, "s", 1), TY("s", 0, "s", 0))
+    cross_uv = A3[0, 1] * kron(TX("s", 1, "s", 0), TY("s", 0, "s", 1)) \
+        + A3[2, 2] * kron(TX("s", 0, "s", 1), TY("s", 1, "s", 0))
+    K[iu:iu + nu_, iv:iv + nu_] += cross_uv
+    K[iv:iv + nu_, iu:iu + nu_] += cross_uv.T
+
+    # ---- bending: kappa = [bx,x, by,y, bx,y + by,x] ----
+    K[ibx:ibx + nbx, ibx:ibx + nbx] += D3[0, 0] * kron(TXC(1, 1), TY("s", 0, "s", 0)) \
+        + D3[2, 2] * kron(TXC(0, 0), TY("s", 1, "s", 1))
+    K[iby:iby + nby, iby:iby + nby] += D3[1, 1] * kron(TX("s", 0, "s", 0), TYC(1, 1)) \
+        + D3[2, 2] * kron(TX("s", 1, "s", 1), TYC(0, 0))
+    cross_bxby = D3[0, 1] * kron(TXCS(1, 0), TYSC(0, 1)) \
+        + D3[2, 2] * kron(TXCS(0, 1), TYSC(1, 0))
+    K[ibx:ibx + nbx, iby:iby + nby] += cross_bxby
+    K[iby:iby + nby, ibx:ibx + nbx] += cross_bxby.T
+
+    # ---- transverse shear: gamma = [w,x - bx, w,y - by] ----
+    K[iw:iw + nu_, iw:iw + nu_] += As * (kron(TX("s", 1, "s", 1), TY("s", 0, "s", 0))
+                                         + kron(TX("s", 0, "s", 0), TY("s", 1, "s", 1)))
+    K[iw:iw + nu_, ibx:ibx + nbx] += -As * kron(TXSC(1, 0), TY("s", 0, "s", 0))
+    K[iw:iw + nu_, iby:iby + nby] += -As * kron(TX("s", 0, "s", 0), TYSC(1, 0))
+    K[ibx:ibx + nbx, iw:iw + nu_] += -As * kron(TXCS(0, 1), TY("s", 0, "s", 0))
+    K[iby:iby + nby, iw:iw + nu_] += -As * kron(TX("s", 0, "s", 0), TYCS(0, 1))
+    K[ibx:ibx + nbx, ibx:ibx + nbx] += As * kron(TXC(0, 0), TY("s", 0, "s", 0))
+    K[iby:iby + nby, iby:iby + nby] += As * kron(TX("s", 0, "s", 0), TYC(0, 0))
+
+    # ---- pressure load ----
+    f = np.zeros(size)
+    ms = np.arange(1, m_max + 1)
+    ns = np.arange(1, n_max + 1)
+    int_x = a / (ms * math.pi) * (1.0 - np.cos(ms * math.pi))
+    int_y = b / (ns * math.pi) * (1.0 - np.cos(ns * math.pi))
+    f[iw:iw + nu_] = pressure * np.outer(int_x, int_y).reshape(-1)
+
+    if smeared is None:
+        # ---- rib line terms at y0 (x-rib) ----
+        s_n = np.sin(ns * math.pi * y0 / b)                        # y of u, v, w, bx
+        c_n = np.cos(np.arange(0, n_max + 1) * math.pi * y0 / b)   # y of by
+        EA = rib["young_modulus"] * rib["area"]
+        EIz = rib["young_modulus"] * rib["iz"]
+        EIy = rib["young_modulus"] * rib["iy"]
+        GJ = rib["young_modulus"] / (2.0 * (1.0 + rib["poisson_ratio"])) * rib["j"]
+        outer_ss = np.outer(s_n, s_n)
+        outer_cc = np.outer(c_n, c_n)
+        outer_sc = np.outer(s_n, c_n)
+        # axial: EA * (d/dx (u - e*bx))^2 on the line
+        K[iu:iu + nu_, iu:iu + nu_] += EA * kron(TX("s", 1, "s", 1), outer_ss)
+        cross_ua = -e * EA * kron(TXSC(1, 1), outer_ss)
+        K[iu:iu + nu_, ibx:ibx + nbx] += cross_ua
+        K[ibx:ibx + nbx, iu:iu + nu_] += cross_ua.T
+        K[ibx:ibx + nbx, ibx:ibx + nbx] += (
+            e * e * EA * kron(TXC(1, 1), outer_ss)
+            + EIz * kron(TXC(1, 1), outer_ss))
+        # torsion: GJ * (d/dx by)^2 on the line
+        K[iby:iby + nby, iby:iby + nby] += GJ * kron(TX("s", 1, "s", 1), outer_cc)
+        # lateral: EIy * (d2/dx2 (v - e*by))^2 on the line
+        t22 = TX("s", 2, "s", 2)
+        K[iv:iv + nu_, iv:iv + nu_] += EIy * kron(t22, outer_ss)
+        cross_vl = -e * EIy * kron(t22, outer_sc)
+        K[iv:iv + nu_, iby:iby + nby] += cross_vl
+        K[iby:iby + nby, iv:iv + nu_] += cross_vl.T
+        K[iby:iby + nby, iby:iby + nby] += e * e * EIy * kron(t22, outer_cc)
+        # rib shear (the reference rib is timoshenko-only): k GA
+        kga = rib["shear_correction"] * (
+            rib["young_modulus"] / (2.0 * (1.0 + rib["poisson_ratio"]))) * rib["area"]
+        K[iw:iw + nu_, iw:iw + nu_] += kga * kron(TX("s", 1, "s", 1), outer_ss)
+        cross_wb = -kga * kron(TXSC(1, 0), outer_ss)
+        K[iw:iw + nu_, ibx:ibx + nbx] += cross_wb
+        K[ibx:ibx + nbx, iw:iw + nu_] += cross_wb.T
+        K[ibx:ibx + nbx, ibx:ibx + nbx] += kga * kron(TXC(0, 0), outer_ss)
+
+    coefficients = np.linalg.solve(K, f)
+    w_coeff = coefficients[iw:iw + nu_].reshape(m_max, n_max)
+    centre = float(sum(w_coeff[m - 1, n - 1] * math.sin(m * math.pi / 2.0)
+                       * math.sin(n * math.pi / 2.0)
+                       for m in ms for n in ns))
+    return {"coefficients": coefficients, "centre_deflection": centre, "size": size}
+
+
+def _ritz_for(line, ny, e, material=None, m_max=RITZ_M, n_max=RITZ_N, smeared=None):
+    """The Ritz reference centre deflection of the x-rib anchor family."""
+    material = material or PlaneStressMaterial.isotropic(E_ISO, NU_ISO)
+    y0 = line * (PLATE_LY / ny)
+    rib = {"area": RIB_SECTION["area"], "iz": RIB_SECTION["iz"],
+           "iy": RIB_SECTION["iy"], "j": RIB_SECTION["j"],
+           "young_modulus": RIB_E, "poisson_ratio": RIB_NU,
+           "shear_correction": SHEAR_FACTOR}
+    return _ritz_solve(PLATE_LX, PLATE_LY, PLATE_T, material.rotated_stiffness,
+                       material.transverse_shear_modulus, SHEAR_FACTOR,
+                       y0, e, rib, PRESSURE, m_max, n_max, smeared=smeared)
+
+
+def _anchor_material(kind="isotropic"):
+    """Normalized material block of the internal entry."""
+    if kind == "isotropic":
+        shear = E_ISO / (2.0 * (1.0 + NU_ISO))
+        return {"kind": "isotropic", "young_modulus_1": E_ISO,
+                "young_modulus_2": E_ISO, "poisson_ratio_12": NU_ISO,
+                "shear_modulus_12": shear, "axis_angle_deg": 0.0,
+                "transverse_shear_modulus": shear}
+    return {"kind": "orthotropic", "young_modulus_1": ORTHO_MATERIAL["young_modulus_1"],
+            "young_modulus_2": ORTHO_MATERIAL["young_modulus_2"],
+            "poisson_ratio_12": ORTHO_MATERIAL["poisson_ratio_12"],
+            "shear_modulus_12": ORTHO_MATERIAL["shear_modulus_12"],
+            "axis_angle_deg": 0.0,
+            "transverse_shear_modulus": ORTHO_MATERIAL["shear_modulus_12"]}
+
+
+def _anchor_solve(nx, ny, axis, line, e, *, ortho=False,
+                  formulation="mitc4_rectangle", theory="timoshenko"):
+    """Solve one anchor case through the internal entry (hand-built inputs)."""
+    parameters = {"lx": PLATE_LX, "ly": PLATE_LY, "nx": nx, "ny": ny,
+                  "thickness": PLATE_T,
+                  "material": _anchor_material("orthotropic" if ortho else "isotropic"),
+                  "formulation": formulation, "shear_factor": SHEAR_FACTOR,
+                  "stiffeners": [{"axis": axis, "line": line, "eccentricity": e,
+                                  "section": dict(RIB_SECTION),
+                                  "young_modulus": RIB_E, "poisson_ratio": RIB_NU,
+                                  "theory": theory, "shear_correction": None}]}
+    supports = {"bending": "hard_simply_supported", "inplane_mount": "edge_fixed",
+                "prescribed": {}}
+    return _solve_stiffened(parameters, supports, {"nodal": {}, "pressure": PRESSURE})
+
+
+def _anchor_centre(result, nx, ny):
+    node = (ny // 2) * (nx + 1) + (nx // 2)
+    return float(result.displacement[DOFS_PER_NODE * node + 2])
+
+
+def _relative(value, reference):
+    return abs(float(value) - float(reference)) / abs(float(reference))
+
+
+def test_s0_classic_coefficient_of_the_ritz_machinery():
+    # the closed Navier value 0.00406235*q*a^4/D; textbooks quote 0.00406.
+    # This gate ran before any FE-vs-Ritz anchor was frozen: it caught two
+    # integral-table bugs in the design phase.
+    material = PlaneStressMaterial.isotropic(E_ISO, NU_ISO)
+    ritz = _ritz_solve(PLATE_LX, PLATE_LY, PLATE_T, material.rotated_stiffness,
+                       material.transverse_shear_modulus, SHEAR_FACTOR,
+                       0.0, 0.0, None, PRESSURE, RITZ_M, RITZ_N, smeared=0.0)
+    classic = 0.00406235 * PRESSURE * PLATE_LX ** 4 / (
+        PLATE_T ** 3 / 12.0 * material.rotated_stiffness[0, 0])
+    assert _relative(ritz["centre_deflection"], classic) <= 1.0e-3   # frozen +5.19e-4
+
+
+def test_s2_e_mirror_is_an_exact_invariant():
+    # the e-mirror invariance of the symmetric mid-line rib: reversing the
+    # eccentricity maps the solution onto itself (frozen 0.0)
+    plus = _anchor_centre(_anchor_solve(12, 12, "x", 6, +ECC), 12, 12)
+    minus = _anchor_centre(_anchor_solve(12, 12, "x", 6, -ECC), 12, 12)
+    assert plus == minus
+
+
+def test_s2b_axis_swap_centre_agrees():
+    x_rib = _anchor_centre(_anchor_solve(12, 12, "x", 6, ECC), 12, 12)
+    y_rib = _anchor_centre(_anchor_solve(12, 12, "y", 6, ECC), 12, 12)
+    assert _relative(x_rib, y_rib) <= 1.0e-10                    # frozen 3.07e-13
+
+
+def test_s7_three_eccentricities_against_the_ritz_reference():
+    ritz = {e: _ritz_for(6, 12, e)["centre_deflection"] for e in (ECC, 0.0, -ECC)}
+    for e in (ECC, 0.0, -ECC):
+        fe = _anchor_centre(_anchor_solve(12, 12, "x", 6, e), 12, 12)
+        assert _relative(fe, ritz[e]) <= 2.0e-2          # frozen 0.797% / 0.721% / 0.797%
+
+
+def test_s8_mesh_convergence_is_monotone():
+    reference = _ritz_for(6, 12, ECC)["centre_deflection"]
+    errors = [_relative(_anchor_centre(_anchor_solve(m, m, "x", m // 2, ECC), m, m),
+                        reference) for m in (4, 8, 12, 16, 24)]
+    assert all(left >= right for left, right in zip(errors, errors[1:]))
+    assert errors[0] <= 1.2e-1                             # frozen 9.66%
+    assert errors[-1] <= 3.0e-3                            # frozen 0.087%
+
+
+def test_s9_truncation_budget_of_the_reference():
+    values = {m: _ritz_for(6, 12, ECC, m_max=m, n_max=m)["centre_deflection"]
+              for m in (25, 29, 39)}
+    assert _relative(values[25], values[29]) <= 2.0e-3     # frozen 6.52e-4
+    assert _relative(values[29], values[39]) <= 2.0e-3    # frozen 1.16e-3
+
+
+def test_s10_offcentre_rib_convergence_is_monotone():
+    reference = _ritz_for(4, 12, ECC)["centre_deflection"]
+    errors = [_relative(_anchor_centre(_anchor_solve(m, m, "x", m // 3, ECC), m, m),
+                        reference) for m in (6, 12, 24)]
+    assert all(left >= right for left, right in zip(errors, errors[1:]))
+    assert errors[1] <= 2.0e-2                            # frozen 1.14%
+    assert errors[-1] <= 3.0e-3                            # frozen 0.093%
+
+
+def test_s12_equilibrium_energy_and_symmetry():
+    result = _solve_stiffened(
+        {"lx": PLATE_LX, "ly": PLATE_LY, "nx": 12, "ny": 12, "thickness": PLATE_T,
+         "material": _anchor_material(), "formulation": "mitc4_rectangle",
+         "shear_factor": SHEAR_FACTOR,
+         "stiffeners": [{"axis": "x", "line": 6, "eccentricity": ECC,
+                         "section": dict(RIB_SECTION), "young_modulus": RIB_E,
+                         "poisson_ratio": RIB_NU, "theory": "timoshenko",
+                         "shear_correction": None}]},
+        {"bending": "hard_simply_supported", "inplane_mount": "edge_fixed",
+         "prescribed": {}},
+        {"pressure": PRESSURE, "nodal": {"40": [50.0, 30.0, 120.0]}})
+    reaction = result.reactions.reshape(-1, 5)
+    applied = result.force.reshape(-1, 5)
+    # translation axes only: the beta rows carry edge moments that
+    # legitimately balance the pressure moment and do not vanish by row-sums
+    balance = reaction[:, :3].sum(axis=0) + applied[:, :3].sum(axis=0)
+    assert float(np.linalg.norm(balance) / np.linalg.norm(
+        applied[:, :3].sum(axis=0))) <= 1.0e-10               # frozen 8.02e-13
+    work = float(result.displacement @ result.force)
+    assert _relative(2.0 * result.strain_energy, work) <= 1.0e-10  # frozen 1.61e-13
+    assert float(np.max(np.abs(result.matrix - result.matrix.T)) / np.linalg.norm(
+        result.matrix)) <= 1.0e-12                             # frozen 1.78e-19
+    assert result.relative_residual <= 1e-8                  # frozen 1.26e-12
+
+
+def test_s13_orthotropic_plate_against_the_ritz_reference():
+    material = PlaneStressMaterial(**{k: v for k, v in ORTHO_MATERIAL.items()
+                                      if k != "kind"})
+    fe = _anchor_centre(_anchor_solve(12, 12, "x", 6, ECC, ortho=True), 12, 12)
+    reference = _ritz_for(6, 12, ECC, material=material)["centre_deflection"]
+    assert _relative(fe, reference) <= 2.0e-2                 # frozen 0.522%
+
+
+def test_s14_scale_case_balances_at_1800_dofs():
+    result = _solve_stiffened(
+        {"lx": PLATE_LX, "ly": PLATE_LY, "nx": 19, "ny": 17, "thickness": PLATE_T,
+         "material": _anchor_material(), "formulation": "q4_full",
+         "shear_factor": SHEAR_FACTOR,
+         "stiffeners": [{"axis": "x", "line": line, "eccentricity": ECC,
+                         "section": dict(RIB_SECTION), "young_modulus": RIB_E,
+                         "poisson_ratio": RIB_NU, "theory": "timoshenko",
+                         "shear_correction": None}
+                        for line in (6, 12)]},
+        {"bending": "hard_simply_supported", "inplane_mount": "edge_fixed",
+         "prescribed": {}},
+        {"pressure": PRESSURE, "nodal": {"100": [50.0, 30.0, 120.0]}})
+    assert DOFS_PER_NODE * 20 * 18 == result.size == 1800
+    assert result.relative_residual <= 1e-8                      # frozen 2.92e-12
+    reaction = result.reactions.reshape(-1, 5)
+    applied = result.force.reshape(-1, 5)
+    balance = reaction[:, :3].sum(axis=0) + applied[:, :3].sum(axis=0)
+    assert float(np.linalg.norm(balance) / np.linalg.norm(
+        applied[:, :3].sum(axis=0))) <= 1.0e-10                # frozen 1.02e-12
+    assert _relative(2.0 * result.strain_energy,
+                     float(result.displacement @ result.force)) <= 1.0e-10
