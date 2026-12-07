@@ -175,6 +175,23 @@ The static result is in memory. Interlaminar three-dimensional equilibrium,
 variable-thickness stacks, folded geometry, thermal or moisture loads,
 angle-ply closed-form references and artifacts remain out of scope.
 
+## Stiffened plates in 0.1.0a16
+
+Schema 1.10 adds eccentrically stiffened rectangular plates: 1..16 beam ribs
+of a single direction, each a frame3d line at height `z = e` whose nodes
+coincide with the plate mesh nodes, tied by six exact rigid-offset
+multi-point constraint rows per node (three arm translations, two in-plane
+rotation equalities and the drilling stitch, with the last node
+positive-oriented). All beam DOFs are slaves and the coupled system
+assembles by exact elimination `K_cond = K_plate + T^T K_beam T` (no penalty
+factors; the Lagrange form is a design-time cross-check only), so a model
+with no rib is bit-identical to the schema 1.8 solver. The rib theory
+defaults to timoshenko (an euler rib records its mesh-refinement
+deviation). The result is in memory with a per-rib interface recovery. A
+laminate plate stays in schema 1.9; crossing rib directions, duplicate
+lines, beam-solid coupling, curved shells and multi-interface constraint
+DAGs remain out of scope.
+
 ## Plate research
 
 The rectangular MITC4 implementation covers hard simply supported edges under
