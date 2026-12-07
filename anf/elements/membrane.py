@@ -134,3 +134,89 @@ def plate_q4_general(width, height, bending, shear_coefficient, formulation):
 def plate_centre_curvature(width, height):
     """3x12 curvature matrix at the element centre ``xi = eta = 0``."""
     return _curvature_matrix(_PLATE_SIGNS_X / (2.0 * width), _PLATE_SIGNS_Y / (2.0 * height))
+
+
+# Element local block layout of the coupled composite-field element below:
+# [u, v] of the four nodes (8 rows) then [w, beta_x, beta_y] of the four nodes
+# (12 rows). The scatter maps to the per-node interleaved global layout
+# [u, v, w, beta_x, beta_y] live with the consumer in anf.laminates.
+COUPLED_MEMBRANE_ROWS = np.array([2 * node + k for node in range(4) for k in (0, 1)])
+COUPLED_PLATE_ROWS = np.array([8 + 3 * node + k for node in range(4) for k in (0, 1, 2)])
+
+
+def coupled_field_element(width, height, membrane, coupling, bending, shear,
+                          shear_factor, formulation):
+    """20x20 coupled composite-field element and its unit-pressure vector.
+
+    The block layout is ``[u, v] x 4`` then ``[w, beta_x, beta_y] x 4`` with
+    corners counter-clockwise from the lower-left corner. ``membrane`` is the
+    laminate ``A``, ``coupling`` the classical coupling matrix ``C`` (often
+    called ``B``), ``bending`` the laminate ``D`` and ``shear`` the 2x2
+    transverse-shear integral ``A_s``; the single scalar ``shear_factor``
+    multiplies the whole shear block:
+
+        K_mm = integral(B_m^T A B_m)
+        K_mb = -integral(B_m^T C B_b)   (fixed by u = u0 - z beta)
+        K_bb = integral(B_b^T D B_b) + shear_factor * integral(T^T A_s T)
+
+    The curvature and shear matrices come from :mod:`anf.plate` through the
+    single import above, exactly like :func:`plate_q4_general`; existing
+    functions are untouched (additive extension only).
+    """
+    points, weights = np.polynomial.legendre.leggauss(2)
+    element = np.zeros((20, 20))
+    unit_load = np.zeros(20)
+    membrane_rows, plate_rows = COUPLED_MEMBRANE_ROWS, COUPLED_PLATE_ROWS
+    for xi, weight_xi in zip(points, weights):
+        for eta, weight_eta in zip(points, weights):
+            shape = (1.0 + _PLATE_SIGNS_X * xi) * (1.0 + _PLATE_SIGNS_Y * eta) / 4.0
+            dx = _PLATE_SIGNS_X * (1.0 + _PLATE_SIGNS_Y * eta) / (2.0 * width)
+            dy = _PLATE_SIGNS_Y * (1.0 + _PLATE_SIGNS_X * xi) / (2.0 * height)
+            b_m = _strain_displacement(width, height, xi, eta)
+            b_b = _curvature_matrix(dx, dy)
+            if formulation == "mitc4_rectangle":
+                transverse = _mitc4_shear_matrix(xi, eta, width, height)
+            else:
+                transverse = np.zeros((2, 12))
+                transverse[0, ::3] = dx
+                transverse[1, ::3] = dy
+                transverse[0, 1::3] = -shape
+                transverse[1, 2::3] = -shape
+            measure = weight_xi * weight_eta * width * height / 4.0
+            element[np.ix_(membrane_rows, membrane_rows)] += (
+                measure * (b_m.T @ membrane @ b_m))
+            coupling_block = measure * (b_m.T @ coupling @ b_b)
+            element[np.ix_(membrane_rows, plate_rows)] += -coupling_block
+            element[np.ix_(plate_rows, membrane_rows)] += -coupling_block.T
+            element[np.ix_(plate_rows, plate_rows)] += (
+                measure * (b_b.T @ bending @ b_b)
+                + shear_factor * measure * (transverse.T @ shear @ transverse))
+            unit_load[plate_rows[::3]] += measure * shape
+    return element, unit_load
+
+
+def membrane_centre_strain(width, height, displacement):
+    """Field-axis membrane strain at the element centre for eight local DOFs."""
+    displacement = np.asarray(displacement, dtype=float)
+    if displacement.shape != (8,):
+        raise ValueError("displacement must hold eight local DOFs [u, v] per node")
+    return _strain_displacement(width, height, 0.0, 0.0) @ displacement
+
+
+def plate_centre_shear(width, height, formulation):
+    """2x12 transverse-shear matrix at the element centre.
+
+    ``gamma = grad(w) - beta`` rows in the plate block layout
+    ``[w, beta_x, beta_y] x 4``, using the element's own formulation.
+    """
+    if formulation == "mitc4_rectangle":
+        return _mitc4_shear_matrix(0.0, 0.0, width, height)
+    shape = np.full(4, 0.25)
+    dx = _PLATE_SIGNS_X / (2.0 * width)
+    dy = _PLATE_SIGNS_Y / (2.0 * height)
+    transverse = np.zeros((2, 12))
+    transverse[0, ::3] = dx
+    transverse[1, ::3] = dy
+    transverse[0, 1::3] = -shape
+    transverse[1, 2::3] = -shape
+    return transverse

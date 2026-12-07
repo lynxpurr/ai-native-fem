@@ -7,7 +7,7 @@ input normalization, load-scale-independent residuals, numeric range failures
 and rejection of non-finite or unbalanced solutions: 67 cases in total, passing
 in both Linux environments. CI builds distributions and
 runs tests against the installed wheel outside the checkout.
-This record covers the tested prototype and the additions through 0.1.0a14. It
+This record covers the tested prototype and the additions through 0.1.0a15. It
 does not certify another development version of ANF. See [methods](methods.md) for
 equations and restrictions.
 
@@ -271,12 +271,57 @@ package, the full suite reported 661 passed and 74 skipped before installing
 SciPy and 747 passed and 2 skipped with the `sparse` extra.
 [CI installation logs](https://github.com/lynxpurr/ai-native-fem/actions/runs/47502491570)
 
+## Laminated plates
+
+Schema 1.9 `laminated_plate` solves one rectangular laminate with the coupled
+FSDT element. The tests reproduce the frozen design anchors through the public
+entry and the normalized internal entry: the ABD degeneration of a single
+isotropic ply is bit-exact against `t Qbar` and `t^3/12 Qbar` with the two
+summation forms agreeing to `1.4e-16` relative on a mixed four-ply stack;
+reversing the ply order negates the coupling matrix exactly and a
+mirror-symmetric stack zeroes it exactly; the transverse-shear rotation
+matches hand-typed components bit-exact; the section coupling closed forms
+(Cramer) and the ply sums with the within-ply `t^3/12` term hold to `1e-12`.
+
+One coupled element carries exactly six zero-energy modes with the six rigid
+modes annihilating to `2.7e-17` relative; the solved-level constant-curvature
+patch pins the coupling-block sign to `2.3e-13` relative against the typed
+`eps0 = A^-1 C kappa` field; a single orthotropic ply degenerates to the
+public schema 1.8 `solve_flat_field` to `1.2e-14` (centre deflection) and
+`6.0e-15` (strain energy) with identical input hashes on the public and
+internal paths; per-ply surface stresses recompute bit-exact and the
+material-axis view is energy-equivalent to `6.5e-16`. At the 1800-DOF cap
+(19x17 elements, 8 plies) the free-DOF residual is `3.8e-13`, the external
+work matches twice the strain energy to `1.5e-13` and the reaction sum plus
+applied load balances to `1.0e-13` of the applied norm; the frozen 15-case
+adversarial battery hits every declared rule with `-180` degrees accepted as
+the valid boundary control.
+
+Against an independent analytic modal (Galerkin) reference: the symmetric
+[0/90/90/0] Reddy-material plate under uniform pressure agrees to `2.7e-4` at
+16x16 with the recorded non-dimensional deflection `wbar = 1.0247`; the
+unsymmetric [0/90] plate with the S-1 pointwise in-plane prescriptions agrees
+to `2.9e-3` at 12x12 (`wbar = 1.9411`); separated `G13 != G23` softens the
+plate by `+18.7%` over the equal-shear control, reproduced by the closed
+form; the isotropic single-ply plate matches the classic `0.004062 q a^4 / D`
+coefficient to `6.6e-4`; mesh convergence is monotone for both layups
+(symmetry `6.2e-3 -> 2.7e-4`, antisymmetry `3.0e-2 -> 1.6e-3`) and the
+thickness sweep a/h = 4..100 stays within `5e-3` of the closed form.
+
+Two behaviour notes are frozen rather than hidden: `q4_full` shear-locks at
+a/h = 100 to `1.26%` of the closed-form deflection (`mitc4_rectangle` reaches
+`99.8%`), and the published higher-order-theory values of Reddy (NASA
+CR-3955) serve only as a thin-limit consistency anchor (+0.016% at a/h = 100)
+because FSDT with `kappa = 5/6` systematically overpredicts thick-plate
+deflections relative to that theory. The result stays `solved_unverified`.
+
 Uniform-pressure rectangles, one-plane cantilever bending, planar truss/frame
 statics, cantilever parameter studies, the documented native mesh projections,
 schema 1.4 modal analysis, schema 1.5 harmonic and transient forced dynamics,
 schema 1.6 linearized elastic buckling, schema 1.7 spatial frame statics
 (Euler/Timoshenko, rotational connections) and schema 1.8 flat composite field
-statics (membrane plus plate bending) are the tested application families.
+statics (membrane plus plate bending) and schema 1.9 laminated plate statics
+(coupled FSDT) are the tested application families.
 The tests do not certify arbitrary inputs or engineering use. Dense assembly
 also restricts model size; the sparse backend does not remove the declared
 limits.
