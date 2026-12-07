@@ -939,3 +939,50 @@ def test_s14_scale_case_balances_at_1800_dofs():
         applied[:, :3].sum(axis=0))) <= 1.0e-10                # frozen 1.02e-12
     assert _relative(2.0 * result.strain_energy,
                      float(result.displacement @ result.force)) <= 1.0e-10
+
+
+# ---------------------------------------------------------------------------
+# PR D: the recorded rows (locking, euler, equivalent-EI) and the example
+# ---------------------------------------------------------------------------
+
+def test_s12b_mitc4_is_gated_and_q4_full_locking_is_recorded():
+    # the q4_full formulation locks with a rib attached: recorded 24.7% of
+    # the reference (no gate - an explicit limitation); mitc4_rectangle
+    # reaches 99.2% and is gated at >= 98%
+    reference = _ritz_for(6, 12, ECC)["centre_deflection"]
+    ratios = {formulation: _anchor_centre(
+        _anchor_solve(12, 12, "x", 6, ECC, formulation=formulation), 12, 12)
+        for formulation in ("mitc4_rectangle", "q4_full")}
+    assert ratios["mitc4_rectangle"] / reference >= 0.98          # frozen 0.992
+    assert ratios["q4_full"] / reference <= 0.5                   # recorded 0.247
+
+
+def test_s16_euler_deviation_grows_with_mesh_refinement():
+    # the euler rib manufactures curvature ~gamma13/dx: the deviation grows
+    # monotonically (recorded 0.42% -> 0.90% from 12x12 to 24x24, no gate)
+    deviations = {}
+    for m in (12, 24):
+        timo = _anchor_centre(_anchor_solve(m, m, "x", m // 2, ECC), m, m)
+        euler = _anchor_centre(_anchor_solve(m, m, "x", m // 2, ECC,
+                                             theory="euler"), m, m)
+        deviations[m] = _relative(euler, timo)
+    assert deviations[24] > deviations[12]                       # recorded growth
+    assert deviations[12] < 1.0e-2                                # recorded 0.42%
+
+
+def test_s11_equivalent_ei_smeared_model_stays_a_recorded_row():
+    # the SPEC demotes the equivalent-EI smeared model to a recorded-only
+    # comparison: frozen 34.7% deviation (mostly membrane-action smearing),
+    # deliberately no accuracy gate
+    smeared = ((RIB_E * RIB_SECTION["iz"]
+                + RIB_E * RIB_SECTION["area"] * ECC ** 2) / PLATE_LY)
+    ritz_smeared = _ritz_for(6, 12, ECC, smeared=smeared)["centre_deflection"]
+    fe = _anchor_centre(_anchor_solve(12, 12, "x", 6, ECC), 12, 12)
+    assert abs(_relative(fe, ritz_smeared) - 0.3467) <= 2.0e-2    # recorded 34.67%
+
+
+def test_stiffened_example_runs():
+    import runpy
+
+    runpy.run_path(str(ROOT / "examples" / "stiffened" / "stiffened_plate.py"),
+                   run_name="__main__")

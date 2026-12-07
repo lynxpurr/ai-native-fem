@@ -315,13 +315,53 @@ CR-3955) serve only as a thin-limit consistency anchor (+0.016% at a/h = 100)
 because FSDT with `kappa = 5/6` systematically overpredicts thick-plate
 deflections relative to that theory. The result stays `solved_unverified`.
 
+## Stiffened plates
+
+Schema 1.10 `stiffened_plate` solves one rectangular plate with eccentric beam
+ribs tied by exact rigid-offset multi-point constraints. The tests reproduce
+the frozen design anchors through the public entry and the normalized
+internal entry: the tie rows are binary exact against analytic inputs (the
+rigid arm, the two rotation equalities and the drilling stitch, with the
+y-rib stitch at `-d/dy (u - e beta_x)` and the last node
+positive-oriented), zero eccentricity is the identity pattern, and the free
+tied system carries exactly the six plate rigid modes with the first
+nonzero eigenvalue at `1.4e-7` of `lambda_max`. The condensation matches an
+explicit Lagrange saddle solve of the same system to `4.6e-12`; the
+interface reconstruction is exact and the tie force rows equal the attached
+members' end actions to `3.6e-12` N, with the drilling of the symmetric
+anchor case a structural zero (`6.8e-17` rad). The zero-rib degeneration is
+bit-identical to the schema 1.8 `solve_flat_field` (displacement, reactions,
+energy and residual), the 28-case adversarial battery hits every declared
+rule, and an off-mesh rib line is rejected at construction time.
+
+Against an independent coupled FSDT Navier-Galerkin (Ritz) series reference
+with analytic 1D integral tables - itself validated against the classic
+`0.00406235 q a^4 / D` SS-UDL coefficient to `+5.2e-4` before any FE
+anchor - the e-mirror is an exact invariant (reversing the eccentricity
+reproduces the centre deflection bitwise), the transposed y-rib agrees to
+`3.1e-13`, the three eccentricities `+e`, `0`, `-e` agree to `0.80%` /
+`0.72%` / `0.80%`, mesh convergence runs monotone from `9.7%` at 4x4 to
+`0.087%` at 24x24, the off-centre rib runs `5.2%` to `0.09%`, and the
+orthotropic plate agrees to `0.52%`. The truncation budget of the
+reference itself is `6.5e-4` (25 vs 29) and `1.2e-3` (29 vs 39). At the
+1800-DOF cap (19x17 elements, two ribs) the residual is `2.9e-12`, the
+external work matches twice the strain energy and the reaction sum plus
+applied load balances to `1.0e-12` of the applied norm.
+
+Three behaviour rows are recorded rather than promised: `q4_full` with a
+rib locks to `24.7%` of the reference (`mitc4_rectangle` reaches `99.2%`,
+gated at `>= 98%`), the euler rib deviation grows `0.42% -> 0.90%` from
+12x12 to 24x24, and the equivalent-EI smeared model deviates `34.7%` from
+the coupled response. The result stays `solved_unverified`.
+
 Uniform-pressure rectangles, one-plane cantilever bending, planar truss/frame
 statics, cantilever parameter studies, the documented native mesh projections,
 schema 1.4 modal analysis, schema 1.5 harmonic and transient forced dynamics,
 schema 1.6 linearized elastic buckling, schema 1.7 spatial frame statics
 (Euler/Timoshenko, rotational connections) and schema 1.8 flat composite field
-statics (membrane plus plate bending) and schema 1.9 laminated plate statics
-(coupled FSDT) are the tested application families.
+statics (membrane plus plate bending), schema 1.9 laminated plate statics
+(coupled FSDT) and schema 1.10 stiffened plate statics (eccentric beam ribs,
+exact ties) are the tested application families.
 The tests do not certify arbitrary inputs or engineering use. Dense assembly
 also restricts model size; the sparse backend does not remove the declared
 limits.
