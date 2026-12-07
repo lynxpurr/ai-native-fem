@@ -115,8 +115,17 @@ Schema 1.9 adds `laminated_plate` declarations; use
 `anf.laminates.solve_laminated_plate`. The material block is a laminate stack
 (1..64 plies with inline materials, per-ply orientations and optional
 `transverse_shear_13`/`transverse_shear_23`); the model-level thickness is
-derived from the ply stack and does not exist as a field. The result is
+derived from the ply stack; does not exist as a field. The result is
 returned in memory and is not an artifact.
+
+Schema 1.10 adds `stiffened_plate` declarations; use
+`anf.model.validate_stiffened_plate_model` and
+`anf.coupling.assemble_coupled_structure`. The model carries the schema 1.8
+homogeneous plate material plus a required `stiffeners` array of 1..16
+single-direction eccentric beam rib lines (inline frame3d-style sections,
+timoshenko default or euler theory); the field basis is the identity (no
+`orientation` field exists) and a laminate material stays in schema 1.9. The
+result is returned in memory and is not an artifact.
 
 The reader checks model-derived array names, shapes, units and positions,
 then compares member lengths and NPY headers before loading numeric data.
