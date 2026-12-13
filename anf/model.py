@@ -45,6 +45,11 @@ _FLAT_MOUNT = ("minimal", "edge_fixed", "prescribed_only")
 _FLAT_FORMULATIONS = ("q4_full", "mitc4_rectangle")
 _FLAT_ORIENTATION_TOLERANCE = 1e-12
 _FLAT_ANGLE_LIMIT = 180.0
+_SOLID_BLOCK = "solid_block"
+_SOLID_DOF_NAMES = ("ux", "uy", "uz")
+_SOLID_FACES = ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max")
+_SOLID_DOF_LIMIT = 1800
+_SOLID_PROJECTION = "anf.solid_block.v1"
 
 
 class ModelValidationError(ValueError):
@@ -682,6 +687,203 @@ def _stiffened(parameters, supports, loads):
     return parameters, loads, supports
 
 
+def _solid_count(value, path):
+    """Segment count with the frozen 1.11 rule: non-integers are invalid_type."""
+    if isinstance(value, bool) or type(value) not in (int, float, Decimal):
+        raise ModelValidationError(path, "invalid_type", "expected an integer")
+    number = _number(value, path)
+    if not number.is_integer() or value != int(number):
+        raise ModelValidationError(path, "invalid_type",
+                                   "expected an integer segment count")
+    if not 1 <= number <= 99:
+        raise ModelValidationError(path, "invalid_value",
+                                   f"expected an integer from 1 to 99")
+    return int(number)
+
+
+def _solid_vector3(value, path):
+    """Three finite numbers; a wrong-length body or force is invalid_value."""
+    if not isinstance(value, (list, tuple)) or len(value) != 3:
+        raise ModelValidationError(path, "invalid_value",
+                                   "expected three finite numbers")
+    return [_number(item, _pointer(path, index)) for index, item in enumerate(value)]
+
+
+def _solid_node(key, path, nodes):
+    """Validate a 1-based decimal node key and return its zero-based index."""
+    if not isinstance(key, str) or not key.isascii() or not key.isdigit():
+        raise ModelValidationError(path, "invalid_value", "expected a node index")
+    index = int(key)
+    if str(index) != key or not 1 <= index <= nodes:
+        raise ModelValidationError(path, "invalid_value",
+                                   f"expected a node index from 1 to {nodes}")
+    return index - 1
+
+
+def _solid_material(value, path):
+    """Validate the schema 1.11 isotropic solid material block."""
+    if not isinstance(value, Mapping):
+        raise ModelValidationError(path, "invalid_type", "expected an object")
+    if "kind" not in value:
+        raise ModelValidationError(_pointer(path, "kind"), "missing_field",
+                                   "field is required")
+    kind = _choice(value["kind"], _pointer(path, "kind"), ("isotropic",),
+                   "unsupported_material")
+    row = _fields(value, path, ("kind", "young_modulus", "poisson_ratio"))
+    young = _positive(row["young_modulus"], _pointer(path, "young_modulus"))
+    poisson = _number(row["poisson_ratio"], _pointer(path, "poisson_ratio"))
+    if not -1.0 < poisson < 0.5:
+        raise ModelValidationError(
+            _pointer(path, "poisson_ratio"), "invalid_value",
+            "expected -1 < nu < 0.5 for a stable isotropic solid")
+    return {"kind": kind, "young_modulus": young, "poisson_ratio": poisson}
+
+
+def _solid_face_nodes(nx, ny, nz, face):
+    """Zero-based node ids on one block face (node planes carry the count)."""
+    axis = {"x": 0, "y": 1, "z": 2}[face[0]]
+    index = {"x_min": 0, "x_max": nx, "y_min": 0, "y_max": ny,
+             "z_min": 0, "z_max": nz}[face]
+    width, plane = nx + 1, (nx + 1) * (ny + 1)
+    ids = []
+    for k in range(nz + 1):
+        for j in range(ny + 1):
+            for i in range(nx + 1):
+                if (i, j, k)[axis] == index:
+                    ids.append(i + j * width + k * plane)
+    return ids
+
+
+def _solid_block(parameters, supports, loads):
+    """Validate a schema 1.11 solid block declaration.
+
+    The normalized form carries zero-based string node keys in
+    ``supports.prescribed`` and ``loads.nodal``; the canonical projection of
+    :func:`canonical_solid_input_hash` is frozen against that shape.
+    """
+    parameters = _fields(parameters, "/model",
+                         ("lx", "ly", "lz", "nx", "ny", "nz", "material"))
+    for name in ("lx", "ly", "lz"):
+        parameters[name] = _positive(parameters[name], f"/model/{name}")
+    for name in ("nx", "ny", "nz"):
+        parameters[name] = _solid_count(parameters[name], f"/model/{name}")
+    nx, ny, nz = (parameters[name] for name in ("nx", "ny", "nz"))
+    nodes = (nx + 1) * (ny + 1) * (nz + 1)
+    if 3 * nodes > _SOLID_DOF_LIMIT:
+        raise ModelValidationError("/model", "size_limit",
+                                   "solid block mesh is limited to 1800 DOFs "
+                                   "(600 nodes)")
+    parameters["material"] = _solid_material(parameters["material"], "/model/material")
+
+    supports = _fields(supports, "/supports", ("faces", "prescribed"))
+    faces = supports["faces"]
+    if not isinstance(faces, list):
+        raise ModelValidationError("/supports/faces", "invalid_type",
+                                   "expected a list of face supports")
+    fixed = set()
+    seen = set()
+    face_rows = []
+    for index, entry in enumerate(faces):
+        path = _pointer("/supports/faces", index)
+        entry = _fields(entry, path, ("face", "components"))
+        name = entry["face"]
+        if name not in _SOLID_FACES:
+            raise ModelValidationError(
+                _pointer(path, "face"), "invalid_value",
+                f"expected one of {', '.join(_SOLID_FACES)}")
+        if name in seen:
+            raise ModelValidationError(
+                _pointer(path, "face"), "invalid_value",
+                f"face {name} appears more than once")
+        seen.add(name)
+        components = entry["components"]
+        if not isinstance(components, list) or not components:
+            raise ModelValidationError(
+                _pointer(path, "components"), "invalid_value",
+                "expected a non-empty list of components")
+        for component in components:
+            if component not in _SOLID_DOF_NAMES:
+                raise ModelValidationError(
+                    _pointer(path, "components"), "unsupported_constraint",
+                    f"unknown component {component!r}")
+        if len(set(components)) != len(components):
+            raise ModelValidationError(
+                _pointer(path, "components"), "invalid_value",
+                "components must not repeat")
+        for node in _solid_face_nodes(nx, ny, nz, name):
+            fixed.update((node, component) for component in components)
+        face_rows.append({"face": name, "components": list(components)})
+    prescribed = supports["prescribed"]
+    if not isinstance(prescribed, Mapping):
+        raise ModelValidationError("/supports/prescribed", "invalid_type",
+                                   "expected an object")
+    prescribed_rows = {}
+    for key, row in prescribed.items():
+        node_path = _pointer("/supports/prescribed", key)
+        node = _solid_node(key, node_path, nodes)
+        if not isinstance(row, Mapping) or not row:
+            raise ModelValidationError(node_path, "invalid_value",
+                                       "expected a non-empty object")
+        values = {}
+        for name, value in row.items():
+            path = _pointer(node_path, name)
+            if name not in _SOLID_DOF_NAMES:
+                raise ModelValidationError(path, "unsupported_constraint",
+                                           f"unknown component {name!r}")
+            number = _number(value, path)
+            if (node, name) in fixed:
+                raise ModelValidationError(path, "invalid_value",
+                                           "DOF is already fixed by a face support")
+            values[name] = number
+        prescribed_rows[str(node)] = values
+    supports = {"faces": face_rows, "prescribed": prescribed_rows}
+
+    loads = _fields(loads, "/loads", ("nodal", "pressure", "body"))
+    nodal = loads["nodal"]
+    if not isinstance(nodal, Mapping):
+        raise ModelValidationError("/loads/nodal", "invalid_type",
+                                   "expected an object")
+    nodal_rows = {}
+    for key, row in nodal.items():
+        path = _pointer("/loads/nodal", key)
+        node = _solid_node(key, path, nodes)
+        if not isinstance(row, Mapping) or "force" not in row:
+            raise ModelValidationError(
+                path, "invalid_value",
+                'nodal entries need a {"force": [fx, fy, fz]} envelope')
+        for extra in row:
+            if extra != "force":
+                raise ModelValidationError(
+                    _pointer(path, extra), "unknown_field", "only force is carried")
+        nodal_rows[str(node)] = {
+            "force": _solid_vector3(row["force"], _pointer(path, "force"))}
+    pressure = loads["pressure"]
+    if not isinstance(pressure, list):
+        raise ModelValidationError("/loads/pressure", "invalid_type",
+                                   "expected a list of face pressures")
+    pressure_rows = []
+    seen = set()
+    for index, entry in enumerate(pressure):
+        path = _pointer("/loads/pressure", index)
+        entry = _fields(entry, path, ("face", "value"))
+        name = entry["face"]
+        if name not in _SOLID_FACES:
+            raise ModelValidationError(
+                _pointer(path, "face"), "invalid_value",
+                f"expected one of {', '.join(_SOLID_FACES)}")
+        if name in seen:
+            raise ModelValidationError(
+                _pointer(path, "face"), "invalid_value",
+                f"face {name} appears more than once")
+        seen.add(name)
+        pressure_rows.append({"face": name,
+                              "value": _number(entry["value"],
+                                               _pointer(path, "value"))})
+    loads = {"nodal": nodal_rows, "pressure": pressure_rows,
+             "body": _solid_vector3(loads["body"], "/loads/body")}
+    return parameters, loads, supports
+
+
 def _frame3d_section(value, path):
     row = _fields(value, path, ("area", "iy", "iz", "j", "ip"))
     return {name: _positive(row[name], _pointer(path, name))
@@ -978,7 +1180,7 @@ class ModelSpec:
         supports_block = None
         if isinstance(doc, Mapping) and "supports" in doc:
             declared = doc.get("schema_version")
-            if declared in ("1.8", "1.9", "1.10"):
+            if declared in ("1.8", "1.9", "1.10", "1.11"):
                 supports_block = doc["supports"]
                 doc = {key: value for key, value in doc.items() if key != "supports"}
             elif declared is not None:
@@ -997,6 +1199,8 @@ class ModelSpec:
             kinds = (_LAMINATED,)
         elif version == "1.10":
             kinds = (_STIFFENED,)
+        elif version == "1.11":
+            kinds = (_SOLID_BLOCK,)
         kind = _choice(doc["problem_type"], "/problem_type", kinds, "unsupported_problem")
         units = _fields(doc["units"], "/units", _SI)
         for name, expected in _SI.items():
@@ -1032,6 +1236,10 @@ class ModelSpec:
             if supports_block is None:
                 raise ModelValidationError("/supports", "missing_field", "field is required")
             model, loads, supports = _stiffened(doc["model"], supports_block, doc["loads"])
+        elif kind == _SOLID_BLOCK:
+            if supports_block is None:
+                raise ModelValidationError("/supports", "missing_field", "field is required")
+            model, loads, supports = _solid_block(doc["model"], supports_block, doc["loads"])
         elif kind == _SPATIAL:
             model, loads, mesh = _frame3d(doc["model"], doc["loads"])
         elif kind == _STRUCTURE:
@@ -1205,4 +1413,22 @@ def canonical_stiffened_plate_input_hash(model):
     payload = validated.to_dict()
     del payload["schema_version"]
     payload["projection"] = "anf.stiffened_plate.v1"
+    return sha256(_json(payload).encode("utf-8")).hexdigest()
+
+
+def validate_solid_model(doc):
+    """Validate a schema 1.11 solid block declaration without solving."""
+    return _validate_model(doc, ("1.11",))
+
+
+def canonical_solid_input_hash(model):
+    """Return the SHA-256 for a validated schema 1.11 solid block declaration.
+
+    The projection excludes solving options: dense and sparse solves of one
+    declaration share the hash.
+    """
+    validated = _validate_model(model, ("1.11",))
+    payload = validated.to_dict()
+    del payload["schema_version"]
+    payload["projection"] = _SOLID_PROJECTION
     return sha256(_json(payload).encode("utf-8")).hexdigest()

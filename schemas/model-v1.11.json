@@ -1,0 +1,265 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/lynxpurr/ai-native-fem/develop/schemas/model-v1.11.json",
+  "title": "ANF model declaration 1.11",
+  "description": "Versioned SI inputs to the solid block solver: one axis-aligned structured hexahedral block at the origin with uniform segment counts, an isotropic linear-elastic material, 8-node trilinear Hex8 elements with full 2x2x2 Gauss integration, face supports and per-node prescribed displacements, nodal forces, face pressures and a uniform body force. The interface is the identity basis: no orientation or origin field exists and the block axes are global XYZ. Runtime validation also checks UTF-8 JSON byte limits, duplicate keys, finite floating-point representation, the 600-node / 1800-DOF mesh cap, segment counts from 1 to 99, duplicate faces, the support/prescribed overlap rule and decimal node-key syntax.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "problem_type",
+    "units",
+    "model",
+    "supports",
+    "loads",
+    "analysis"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.11"
+    },
+    "problem_type": {
+      "const": "solid_block"
+    },
+    "units": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "length",
+        "force",
+        "stress"
+      ],
+      "properties": {
+        "length": {
+          "const": "m"
+        },
+        "force": {
+          "const": "N"
+        },
+        "stress": {
+          "const": "Pa"
+        }
+      }
+    },
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lx",
+        "ly",
+        "lz",
+        "nx",
+        "ny",
+        "nz",
+        "material"
+      ],
+      "properties": {
+        "lx": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Block extent along the global x axis in m."
+        },
+        "ly": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Block extent along the global y axis in m."
+        },
+        "lz": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Block extent along the global z axis in m."
+        },
+        "nx": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 99,
+          "description": "Uniform segment count along x; (nx+1)(ny+1)(nz+1) is limited to 600 nodes."
+        },
+        "ny": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 99,
+          "description": "Uniform segment count along y."
+        },
+        "nz": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 99,
+          "description": "Uniform segment count along z."
+        },
+        "material": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "young_modulus",
+            "poisson_ratio"
+          ],
+          "properties": {
+            "kind": {
+              "const": "isotropic"
+            },
+            "young_modulus": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "description": "Young's modulus in Pa."
+            },
+            "poisson_ratio": {
+              "type": "number",
+              "exclusiveMinimum": -1,
+              "exclusiveMaximum": 0.5,
+              "description": "Poisson's ratio; the open interval keeps the 3D isotropic constitutive matrix positive definite."
+            }
+          }
+        }
+      }
+    },
+    "supports": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "faces",
+        "prescribed"
+      ],
+      "properties": {
+        "faces": {
+          "type": "array",
+          "description": "Zero-displacement component sets on block faces; each face appears at most once and face-face unions are legal.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "face",
+              "components"
+            ],
+            "properties": {
+              "face": {
+                "enum": [
+                  "x_min",
+                  "x_max",
+                  "y_min",
+                  "y_max",
+                  "z_min",
+                  "z_max"
+                ]
+              },
+              "components": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "enum": [
+                    "ux",
+                    "uy",
+                    "uz"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "prescribed": {
+          "type": "object",
+          "description": "Per-node displacement values keyed by 1-based decimal node index without leading zeros; overlapping a face-supported DOF is rejected.",
+          "additionalProperties": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": false,
+            "properties": {
+              "ux": {
+                "type": "number"
+              },
+              "uy": {
+                "type": "number"
+              },
+              "uz": {
+                "type": "number"
+              }
+            }
+          }
+        }
+      }
+    },
+    "loads": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "nodal",
+        "pressure",
+        "body"
+      ],
+      "properties": {
+        "nodal": {
+          "type": "object",
+          "description": "Nodal forces keyed by 1-based decimal node index; each entry carries a force envelope.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "force"
+            ],
+            "properties": {
+              "force": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": {
+                  "type": "number"
+                }
+              }
+            }
+          }
+        },
+        "pressure": {
+          "type": "array",
+          "description": "Face pressures in Pa, positive against the outward normal; each face appears at most once.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "face",
+              "value"
+            ],
+            "properties": {
+              "face": {
+                "enum": [
+                  "x_min",
+                  "x_max",
+                  "y_min",
+                  "y_max",
+                  "z_min",
+                  "z_max"
+                ]
+              },
+              "value": {
+                "type": "number",
+                "description": "Pressure magnitude in Pa; positive values press into the solid."
+              }
+            }
+          }
+        },
+        "body": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "number"
+          },
+          "description": "Uniform body force in N/m^3."
+        }
+      }
+    },
+    "analysis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "const": "static"
+        }
+      }
+    }
+  }
+}
