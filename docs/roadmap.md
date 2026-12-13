@@ -51,9 +51,10 @@ and research workflow:
 
 The CLI and MCP accept schema 1.0 and 1.1 single-solve declarations. Schema
 1.2/1.3 batch runs, parameter studies and native mesh import are Python
-interfaces. The package remains linear: 3D frames, shear deformation,
-buckling, nonlinear analysis, shells and solids are not included; harmonic and
-transient dynamics are Python-only (see below).
+interfaces. The package remains linear: 3D beam-solid coupling, geometric
+nonlinearity, shells, unstructured or imported solid meshes and nonlinear
+materials are not included; harmonic and transient dynamics are Python-only
+(see below).
 
 ## Modal analysis in 0.1.0a6
 
@@ -191,6 +192,23 @@ deviation). The result is in memory with a per-rib interface recovery. A
 laminate plate stays in schema 1.9; crossing rib directions, duplicate
 lines, beam-solid coupling, curved shells and multi-interface constraint
 DAGs remain out of scope.
+
+## Solid blocks in 0.1.0a17
+
+Schema 1.11 adds one structured axis-aligned hexahedral block of fully
+integrated 8-node Hex8 elements under small-strain linear elasticity:
+uniform segment counts (600 nodes / 1800 DOFs cap), an isotropic material,
+face supports, per-node prescribed displacements, nodal forces, face
+pressures and a uniform body force. The solve inherits the schema 1.8
+semantics verbatim (stability gate, unscaled dense solve, residual gate,
+fixed-row reactions, energy bracket order) with an optional
+structural-gated sparse backend. `recover_solid_field` returns per-element
+Gauss-point and corner stresses with their own labels — never averaged
+across elements. Shear and volumetric locking stay explicit: the slender
+and near-incompressible record rows with their visibility gates document
+the limitation, and nu approaching 0.5 has a measured residual-gate
+failure boundary. Imported meshes, mixed cell types, orthotropic or
+laminated 3D and any stabilization coefficient remain out of scope.
 
 ## Plate research
 

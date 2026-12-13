@@ -214,7 +214,19 @@ limited to the planar constant-section truss/frame forms with consistent mass,
 small displacements and zero supports; it does not include plate mass, shear
 deformation, rotary inertia, damping or nonlinearity. The
 [validation record](validation.md) lists the tested material, thicknesses,
-boundary conditions and loads. Results require independent review for an
+boundary conditions and loads.
+
+Solid blocks (schema 1.11) solve small-strain linear elasticity on one
+structured axis-aligned hexahedral block of fully integrated 8-node Hex8
+elements with the same numerical discipline: a Jacobi-scaled spectral
+stability gate, an unscaled dense solve, a 1e-8 free-DOF relative residual
+gate with the effective right-hand side, fixed-row reactions and the shared
+energy bracket order. Face pressures load against the outward normal with
+exact 2x2 face quadrature; the stress recovery stays per-element at the
+Gauss points and corners without cross-element averaging. Fully integrated
+hexahedra lock in slender bending and near-incompressible bending — both
+are declared limitations with recorded visibility gates and a measured
+residual-gate failure boundary near nu = 0.5. Results require independent review for an
 engineering application.
 
 Inputs are stored as finite Python floats and integer mesh counts, including
