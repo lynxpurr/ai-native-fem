@@ -52,6 +52,7 @@
     "anf/service/http.py",
     "anf/service/jobs.py",
     "anf/service/worker.py",
+    "anf/solid.py",
     "anf/stability.py",
     "anf/structures.py",
     "anf/studies.py",
