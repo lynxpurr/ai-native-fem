@@ -38,7 +38,8 @@ from .model import canonical_solid_input_hash, validate_solid_model
 from .structures import StructureSolveError
 from .verification import _json
 
-__all__ = ["SolidBox", "SolidResult", "solve_solid"]
+__all__ = ["SolidBox", "SolidField", "SolidResult", "recover_solid_field",
+           "solve_solid"]
 
 DOFS = ("ux", "uy", "uz")
 DOFS_PER_NODE = 3
@@ -311,4 +312,71 @@ def _solve_solid(model, supports, loads, *, sparse=None, input_hash=None):
         material=_plain(model["material"]),
         versions=_versions(),
         input_hash=input_hash or _normalized_hash(model, supports, loads),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class SolidField:
+    """Recovered stress field of a solid solve, one row per evaluation point.
+
+    Both blocks are element-major with eight points per element, so row ``i``
+    carries the label ``(element i // 8, point i % 8, positions[i])``. Stresses
+    are Voigt ``[sx, sy, sz, txy, tyz, txz]`` in Pa. The corner values are
+    evaluated directly inside each element and are never averaged across
+    elements: a shared mesh node legitimately carries different corner values
+    from each adjacent element, and the result contract offers no undefined
+    "nodal stress".
+    """
+
+    gauss_positions: np.ndarray
+    gauss_stress: np.ndarray
+    gauss_von_mises: np.ndarray
+    corner_positions: np.ndarray
+    corner_stress: np.ndarray
+    element_count: int
+    points_per_element: int = 8
+
+
+def recover_solid_field(result):
+    """Recover per-element Gauss-point and corner stresses from a solve.
+
+    Gauss points carry the von Mises scalar; corners carry labels
+    ``(element, corner, global position)`` with no cross-element averaging.
+    """
+    from .elements.hex8 import _GAUSS_POINTS, _HEX8_CORNERS, hex8_shape, hex8_strain
+
+    d_matrix = isotropic_d(result.material["young_modulus"],
+                           result.material["poisson_ratio"])
+    coordinates = result.mesh.coordinates()
+    gauss_positions, gauss_stress = [], []
+    corner_positions, corner_stress = [], []
+    for nodes in result.elements:
+        local = result.displacement[_element_dofs(nodes)]
+        element_coordinates = coordinates[nodes]
+        for xi in _GAUSS_POINTS:
+            for eta in _GAUSS_POINTS:
+                for zeta in _GAUSS_POINTS:
+                    values, _ = hex8_shape(xi, eta, zeta)
+                    strain = hex8_strain(element_coordinates, local, xi, eta, zeta)
+                    gauss_positions.append(values @ element_coordinates)
+                    gauss_stress.append(d_matrix @ strain)
+        for corner, natural in enumerate(_HEX8_CORNERS):
+            strain = hex8_strain(element_coordinates, local, *natural)
+            corner_positions.append(element_coordinates[corner])
+            corner_stress.append(d_matrix @ strain)
+    gauss_stress = np.array(gauss_stress)
+    corner_stress = np.array(corner_stress)
+    von_mises = np.sqrt(0.5 * (
+        (gauss_stress[:, 0] - gauss_stress[:, 1]) ** 2
+        + (gauss_stress[:, 1] - gauss_stress[:, 2]) ** 2
+        + (gauss_stress[:, 2] - gauss_stress[:, 0]) ** 2
+        + 6.0 * (gauss_stress[:, 3] ** 2 + gauss_stress[:, 4] ** 2
+                 + gauss_stress[:, 5] ** 2)))
+    return SolidField(
+        gauss_positions=np.array(gauss_positions),
+        gauss_stress=gauss_stress,
+        gauss_von_mises=von_mises,
+        corner_positions=np.array(corner_positions),
+        corner_stress=corner_stress,
+        element_count=len(result.elements),
     )
