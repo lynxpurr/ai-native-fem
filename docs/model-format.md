@@ -127,6 +127,17 @@ timoshenko default or euler theory); the field basis is the identity (no
 `orientation` field exists) and a laminate material stays in schema 1.9. The
 result is returned in memory and is not an artifact.
 
+Schema 1.11 adds `solid_block` declarations; use
+`anf.model.validate_solid_model` and `anf.solid.solve_solid`. The model is
+one structured axis-aligned block at the origin (extents `lx/ly/lz`,
+uniform segment counts `nx/ny/nz` from 1 to 99, 600-node / 1800-DOF cap,
+identity basis with no `orientation` or `origin` field) with an isotropic
+material (`-1 < nu < 0.5`). Supports are face component sets plus per-node
+prescribed displacements; loads are nodal force envelopes, face pressures
+(positive against the outward normal) and one uniform body force. The
+result and the `anf.solid.recover_solid_field` stress field are returned
+in memory and are not artifacts.
+
 The reader checks model-derived array names, shapes, units and positions,
 then compares member lengths and NPY headers before loading numeric data.
 Arrays use C-order little-endian float64 in NPY 1.0 members of a single-volume

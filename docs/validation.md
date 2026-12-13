@@ -7,7 +7,7 @@ input normalization, load-scale-independent residuals, numeric range failures
 and rejection of non-finite or unbalanced solutions: 67 cases in total, passing
 in both Linux environments. CI builds distributions and
 runs tests against the installed wheel outside the checkout.
-This record covers the tested prototype and the additions through 0.1.0a16. It
+This record covers the tested prototype and the additions through 0.1.0a17. It
 does not certify another development version of ANF. See [methods](methods.md) for
 equations and restrictions.
 
@@ -354,14 +354,37 @@ gated at `>= 98%`), the euler rib deviation grows `0.42% -> 0.90%` from
 12x12 to 24x24, and the equivalent-EI smeared model deviates `34.7%` from
 the coupled response. The result stays `solved_unverified`.
 
+## Solid blocks
+
+`tests/test_hex8.py` exercises schema 1.11 through the public entry and the
+normalized internal entry. The element anchors check the shape-function
+identities, the distorted-element linear-gradient patch, the geometry,
+material and strain-guard rejections and the 35-case input battery. The
+solve anchors check the six rigid modes of the free element and block, the
+face-pressure and body-force conservation, the Clapeyron work-energy and
+global equilibrium from independently rebuilt loads, the uniaxial
+closed-form reaction and stresses, the quadratic Dirichlet exactness and
+the trigonometric manufactured solution (O(h^2) displacement, O(h) Gauss
+stress, FD row-by-row equilibrium of the closed form), the 3861-DOF dense
+scale anchor, the sparse parity, the axis permutation, the fully prescribed
+degenerate identity and both solver failure codes. The recovery anchors
+check the per-element label counts and the recorded interior-node corner
+spread; the locking anchors record the slender shear family and the
+near-incompressible family with visibility gates and the nu = 0.4999
+residual-gate failure boundary. Over forty anchor values reproduce the
+frozen design vectors bit for bit on the design environment; the public
+solve is bit-identical to the design probe's dense pipeline on identical
+inputs. The result stays `solved_unverified`.
+
 Uniform-pressure rectangles, one-plane cantilever bending, planar truss/frame
 statics, cantilever parameter studies, the documented native mesh projections,
 schema 1.4 modal analysis, schema 1.5 harmonic and transient forced dynamics,
 schema 1.6 linearized elastic buckling, schema 1.7 spatial frame statics
-(Euler/Timoshenko, rotational connections) and schema 1.8 flat composite field
+(Euler/Timoshenko, rotational connections), schema 1.8 flat composite field
 statics (membrane plus plate bending), schema 1.9 laminated plate statics
-(coupled FSDT) and schema 1.10 stiffened plate statics (eccentric beam ribs,
-exact ties) are the tested application families.
+(coupled FSDT), schema 1.10 stiffened plate statics (eccentric beam ribs,
+exact ties) and schema 1.11 solid block statics (fully integrated Hex8 on a
+structured axis-aligned block) are the tested application families.
 The tests do not certify arbitrary inputs or engineering use. Dense assembly
 also restricts model size; the sparse backend does not remove the declared
 limits.
