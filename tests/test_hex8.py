@@ -40,7 +40,13 @@ from anf.model import (
     canonical_solid_input_hash,
     validate_solid_model,
 )
-from anf.solid import SolidBox, _element_dofs, _solve_solid, solve_solid
+from anf.solid import (
+    SolidBox,
+    _element_dofs,
+    _solve_solid,
+    recover_solid_field,
+    solve_solid,
+)
 from anf.structures import StructureSolveError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -337,7 +343,10 @@ def test_schema_file_and_packaging_inventory():
     inventory = json.loads(inventory_path.read_text())
     assert "schemas/model-v1.11.json" in inventory["source_distribution"]
     assert "tests/test_hex8.py" in inventory["source_distribution"]
-    assert "anf/elements/hex8.py" in inventory["package"]
+    assert "docs/hex8.md" in inventory["source_distribution"]
+    assert "examples/solids/pressure_body_block.py" in inventory["source_distribution"]
+    for entry in ("anf/elements/hex8.py", "anf/solid.py"):
+        assert entry in inventory["package"]
 
 
 # ---------------------------------------------------------------------------
@@ -881,3 +890,95 @@ def test_input_hash_trinity():
     assert solve_solid(doc).input_hash == frozen            # public path
     assert canonical_solid_input_hash(doc) == frozen        # projection
     assert _solve_solid(**normalized).input_hash == frozen  # internal entry
+
+
+# ---------------------------------------------------------------------------
+# PR D: stress recovery, locking record rows and the example
+# ---------------------------------------------------------------------------
+
+def test_h3c_stress_labels_no_averaging():
+    result = solve_solid(_mms_doc(4))
+    field = recover_solid_field(result)
+    assert field.element_count == result.elements.shape[0] == 64
+    assert field.points_per_element == 8
+    assert field.gauss_stress.shape == (8 * 64, 6)
+    assert field.corner_stress.shape == (8 * 64, 6)
+    interior = result.mesh.node_id(2, 2, 2)
+    values = []
+    for index, nodes in enumerate(result.elements):
+        if interior in nodes:
+            corner = list(nodes).index(interior)
+            values.append(field.corner_stress[8 * index + corner, 0])
+    # eight elements share the interior node; corner values legitimately
+    # differ because no cross-element averaging is performed (frozen spread
+    # 1.41346e8 Pa is the recorded non-uniqueness evidence)
+    assert len(values) == 8                       # frozen element count
+    spread = float(max(values) - min(values))
+    assert spread == pytest.approx(1.4134615384615391e8, rel=1e-9)
+
+
+def test_h2c_slender_locking_record_rows():
+    young, poisson = 210e9, 0.3
+    lx, ly, lz, tip = 1.0, 0.1, 0.1, 1000.0
+    inertia = ly * lz ** 3 / 12.0
+    delta_eb = tip * lx ** 3 / (3.0 * young * inertia)
+    shear_modulus = young / (2 * (1 + poisson))
+    delta_tim = delta_eb + tip * lx / ((5.0 / 6.0) * shear_modulus * ly * lz)
+    assert delta_eb == 1.9047619047619046e-4     # frozen analytic reference
+    assert delta_tim == 1.9196190476190473e-4     # frozen Timoshenko record
+    rows = {}
+    for nx, nz in ((10, 1), (10, 2), (10, 4), (20, 4)):
+        result = solve_solid(_cantilever_doc(nx, nz, tip=tip))
+        tip_nodes = result.mesh.face_nodes("x_max")
+        deflection = -min(result.displacement.reshape(-1, 3)[node, 2]
+                          for node in tip_nodes)
+        rows[(nx, nz)] = abs(deflection - delta_eb) / delta_eb
+    # visibility gate: shear locking stays visible at the coarse end
+    assert rows[(10, 1)] >= 2e-1                   # frozen 35.2% (1.76x margin)
+    assert rows[(10, 2)] <= rows[(10, 1)]          # monotone under refinement
+    assert rows[(10, 4)] <= rows[(10, 2)]
+    assert rows[(20, 4)] <= rows[(10, 4)]
+    assert rows[(20, 4)] <= 1.2e-1                 # frozen 10.1% (1.18x margin)
+
+
+def test_h2d_near_incompressible_locking():
+    young = 210e9
+    amplitude = 1e-4
+    # (a) displacement-dominated trig MMS: the error stays flat across the
+    # swept range, documenting the boundary of the locking observation
+    trig = {}
+    for poisson in (0.3, 0.45, 0.49, 0.495):
+        result = _solve_solid(**_trig_normalized(6, amplitude=amplitude,
+                                                 poisson=poisson))
+        exact_u, _ = _trig_exact(amplitude, result.mesh.coordinates(),
+                                 young, poisson)
+        got = result.displacement[0::3]
+        trig[poisson] = float(np.linalg.norm(got - exact_u)
+                              / np.linalg.norm(exact_u))
+    flatness = max(abs(trig[p] - trig[0.3]) / trig[0.3]
+                   for p in (0.45, 0.49, 0.495))
+    assert flatness <= 2e-1                        # frozen 0.144 (~1.4x margin)
+    # (b) bending-dominated cantilever: the error amplifies toward nu = 0.5
+    inertia = 0.1 * 0.1 ** 3 / 12.0
+    delta_eb = 1000.0 * 1.0 ** 3 / (3.0 * young * inertia)
+    errors = []
+    for poisson in (0.3, 0.45, 0.49, 0.499, 0.4999):
+        result = solve_solid(_cantilever_doc(10, 2, young=young,
+                                             poisson=poisson))
+        tip_nodes = result.mesh.face_nodes("x_max")
+        deflection = -min(result.displacement.reshape(-1, 3)[node, 2]
+                          for node in tip_nodes)
+        errors.append(abs(deflection - delta_eb) / delta_eb)
+    assert errors[3] >= 5e-1                       # frozen 74.1% (1.48x margin)
+    assert all(b >= a for a, b in zip(errors, errors[1:]))  # amplification
+    # measured failure boundary: the residual gate trips on the fine mesh
+    with pytest.raises(StructureSolveError) as raised:
+        solve_solid(_cantilever_doc(20, 4, young=young, poisson=0.4999))
+    assert raised.value.code == "relative_residual_exceeded"
+
+
+def test_solid_example_runs():
+    import runpy
+
+    runpy.run_path(str(ROOT / "examples" / "solids" / "pressure_body_block.py"),
+                   run_name="__main__")
