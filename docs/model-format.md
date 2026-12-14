@@ -138,6 +138,16 @@ prescribed displacements; loads are nodal force envelopes, face pressures
 result and the `anf.solid.recover_solid_field` stress field are returned
 in memory and are not artifacts.
 
+Schema 1.12 adds `nonlinear_structure` declarations; use
+`anf.nonlinear.validate_nonlinear_structure_model` and
+`anf.nonlinear.solve_load_steps`. The model reuses the planar structure
+fields (named nodes, `truss2d`/`frame2d` members without subdivisions or
+end connections, zero-restraint supports) and accepts conservative nodal
+loads only (`fx`/`fy`, `mz` at frame nodes). The analysis block carries
+the load levels and iteration budget (`steps`, `residual_tolerance`,
+`max_iterations`, `max_halvings`) and is part of the canonical input hash.
+The result is returned in memory and is not an artifact.
+
 The reader checks model-derived array names, shapes, units and positions,
 then compares member lengths and NPY headers before loading numeric data.
 Arrays use C-order little-endian float64 in NPY 1.0 members of a single-volume

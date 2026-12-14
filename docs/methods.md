@@ -186,6 +186,27 @@ the per-rib interface recovery - beam displacement, member end actions
 and tie force rows - alongside the coupled matrix and partition. See
 [Coupled stiffened plates](coupling.md).
 
+## Nonlinear 2D frames
+
+The geometrically nonlinear planar frame solver (schema 1.12) uses
+length-corrected corotational members: the local member matrix keeps the
+linear Euler-Bernoulli form, the axial measure adds the curvature bulge of
+the member's own cubic interpolation (which removes the membrane locking
+of the plain chord stretch at realistic axial ratios and yields
+fourth-order arc-bend convergence), the chord stretch is evaluated as
+`(Ln^2 - L^2)/(Ln + L)` term by term so the cancellation floor stays
+proportional to the deformation, and the local end rotations are
+increments, giving machine-precision rigid-rotation objectivity. The
+chassis marches the conservative reference load through uniform levels
+with full-step Newton (a displacement-blowup safeguard and a stall
+counter instead of residual-monotone line searches, which crawl on the
+benign membrane transient of bending predictors), re-equilibrating the
+total load each level on a diagonally equilibrated, legitimately
+indefinite tangent. The relative 1e-8 convergence gate carries an
+`eps * cond` floor model; a failed or short-delivered final level rolls
+back to the last true equilibrium instead of reporting a shrunken load as
+success. See [Nonlinear 2D frames](nonlinear-beam.md).
+
 ## Restrictions
 
 The plate model is limited to homogeneous isotropic, rectangular and

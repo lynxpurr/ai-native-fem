@@ -51,10 +51,12 @@ and research workflow:
 
 The CLI and MCP accept schema 1.0 and 1.1 single-solve declarations. Schema
 1.2/1.3 batch runs, parameter studies and native mesh import are Python
-interfaces. The package remains linear: 3D beam-solid coupling, geometric
-nonlinearity, shells, unstructured or imported solid meshes and nonlinear
-materials are not included; harmonic and transient dynamics are Python-only
-(see below).
+interfaces. The package stays small-displacement outside the planar frame family:
+3D beam-solid coupling, shells, unstructured or imported solid meshes and
+nonlinear materials are not included. Geometric nonlinearity is included
+for planar truss/frame models under conservative nodal loads (schema 1.12);
+arc-length path following, follower loads and finite-strain materials
+remain out. Harmonic and transient dynamics are Python-only (see below).
 
 ## Modal analysis in 0.1.0a6
 
@@ -193,7 +195,7 @@ laminate plate stays in schema 1.9; crossing rib directions, duplicate
 lines, beam-solid coupling, curved shells and multi-interface constraint
 DAGs remain out of scope.
 
-## Solid blocks in 0.1.0a17
+## Solid blocks in 0.1.0a18
 
 Schema 1.11 adds one structured axis-aligned hexahedral block of fully
 integrated 8-node Hex8 elements under small-strain linear elasticity:
