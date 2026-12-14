@@ -1,26 +1,26 @@
 # AI-Native FEM (ANF)
 
-ANF is a Python research package for linear finite element analysis of
+ANF is a Python research package for finite element analysis of
 Euler–Bernoulli cantilevers, rectangular Reissner–Mindlin plates, planar
-trusses and frames, six-DOF spatial frames, flat composite fields and
-stiffened plates, with consistent-mass modal, harmonic and transient dynamics
-and linearized elastic buckling for the planar models. The `v0.1.0a17`
-research prerelease adds solid blocks: one structured axis-aligned
-hexahedral block of fully integrated 8-node Hex8 elements under schema 1.11,
-with the schema 1.8 solve semantics inherited verbatim, an optional
-structural-gated sparse backend and a per-element Gauss/corner stress
-recovery that never averages across elements.
-[GitHub prerelease](https://github.com/lynxpurr/ai-native-fem/releases/tag/v0.1.0a17) ·
-[Release notes](docs/releases/0.1.0a17.md)
+trusses and frames, six-DOF spatial frames, flat composite fields,
+stiffened plates and solid blocks, with consistent-mass modal, harmonic and
+transient dynamics, linearized elastic buckling for the planar models, and
+geometrically nonlinear statics for the planar frames. The `v0.1.0a18`
+research prerelease adds nonlinear 2D frames: length-corrected corotational
+members under conservative nodal loads with load-stepped full-step Newton,
+schema 1.12, rollback on non-convergence and machine-precision rigid-rotation
+objectivity.
+[GitHub prerelease](https://github.com/lynxpurr/ai-native-fem/releases/tag/v0.1.0a18) ·
+[Release notes](docs/releases/0.1.0a18.md)
 
 ## Install
 
 Create and activate a virtual environment with Python 3.11 or newer.
-Download `ai_native_fem-0.1.0a17-py3-none-any.whl` from the prerelease and
+Download `ai_native_fem-0.1.0a18-py3-none-any.whl` from the prerelease and
 run this command from the directory containing the wheel.
 
 ```sh
-python -m pip install "./ai_native_fem-0.1.0a17-py3-none-any.whl"
+python -m pip install "./ai_native_fem-0.1.0a18-py3-none-any.whl"
 ```
 
 The base installation provides the Python API and the `anf` command. Pip
@@ -41,9 +41,9 @@ print(result.deflection[-1])  # approximately 0.0126984 m
 ### Command line
 
 Get the example inputs from the matching source distribution on the release
-page or the `v0.1.0a17` tag. Run these commands from the directory containing
+page or the `v0.1.0a18` tag. Run these commands from the directory containing
 `examples/`. Choose a fresh output directory each time you solve.
-[Tagged cantilever input](https://github.com/lynxpurr/ai-native-fem/blob/v0.1.0a17/examples/models/cantilever.json)
+[Tagged cantilever input](https://github.com/lynxpurr/ai-native-fem/blob/v0.1.0a18/examples/models/cantilever.json)
 
 ```sh
 anf validate examples/models/cantilever.json --json
@@ -179,7 +179,7 @@ path. [Buckling guide](docs/buckling.md)
 Install the wheel with the `mcp` extra to enable the server.
 
 ```sh
-python -m pip install "./ai_native_fem-0.1.0a17-py3-none-any.whl[mcp]"
+python -m pip install "./ai_native_fem-0.1.0a18-py3-none-any.whl[mcp]"
 ```
 
 Configure your client to launch `anf-mcp --workspace PATH`. Use an existing

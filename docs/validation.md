@@ -7,7 +7,7 @@ input normalization, load-scale-independent residuals, numeric range failures
 and rejection of non-finite or unbalanced solutions: 67 cases in total, passing
 in both Linux environments. CI builds distributions and
 runs tests against the installed wheel outside the checkout.
-This record covers the tested prototype and the additions through 0.1.0a17. It
+This record covers the tested prototype and the additions through 0.1.0a18. It
 does not certify another development version of ANF. See [methods](methods.md) for
 equations and restrictions.
 
@@ -376,6 +376,25 @@ frozen design vectors bit for bit on the design environment; the public
 solve is bit-identical to the design probe's dense pipeline on identical
 inputs. The result stays `solved_unverified`.
 
+## Nonlinear 2D frames
+
+`tests/test_nonlinear_beam.py` exercises schema 1.12 through the public
+entry. The battery freezes the design-record anchors: the end-moment
+circular arc at three rotations (fourth-order grid convergence, grid
+errors matching the frozen design vectors to twelve significant digits,
+with the single-member 3pi/2 rollback row asserted as a recorded
+applicability limit), the tip-force elastica against two independent
+references (RK4 shooting and first-integral quadrature, cross-checked to
+3.6e-15) at five loads, machine-precision rigid-rotation objectivity, the
+two-bar von Mises truss closed-form path with the limit-point failure and
+rollback (the committed state stays a true equilibrium), the cubic
+small-load degeneracy band, the finite-difference directional-derivative
+consistency of the consistent tangent with the roundoff floor, step-count
+independence, reaction and energy closure, tangent symmetry, the one-turn
+branch warning and the contract/failure-code/hash/sparse rows. The frozen
+thresholds from the design record execute unchanged. The result stays
+`solved_unverified`.
+
 Uniform-pressure rectangles, one-plane cantilever bending, planar truss/frame
 statics, cantilever parameter studies, the documented native mesh projections,
 schema 1.4 modal analysis, schema 1.5 harmonic and transient forced dynamics,
@@ -383,8 +402,10 @@ schema 1.6 linearized elastic buckling, schema 1.7 spatial frame statics
 (Euler/Timoshenko, rotational connections), schema 1.8 flat composite field
 statics (membrane plus plate bending), schema 1.9 laminated plate statics
 (coupled FSDT), schema 1.10 stiffened plate statics (eccentric beam ribs,
-exact ties) and schema 1.11 solid block statics (fully integrated Hex8 on a
-structured axis-aligned block) are the tested application families.
+exact ties), schema 1.11 solid block statics (fully integrated Hex8 on a
+structured axis-aligned block) and schema 1.12 geometrically nonlinear
+planar frame statics (corotational members under conservative nodal loads)
+are the tested application families.
 The tests do not certify arbitrary inputs or engineering use. Dense assembly
 also restricts model size; the sparse backend does not remove the declared
 limits.
