@@ -12,7 +12,6 @@ import math
 import numpy as np
 import pytest
 
-from anf.backends.scipy import SparseSolve
 from anf.model import ModelValidationError
 from anf.nonlinear import (IterationHistory, NonlinearBeamModel,
                            NonlinearResult, solve_load_steps,
@@ -440,6 +439,9 @@ def test_options_override_and_hash():
 
 
 def test_sparse_path_matches_dense():
+    pytest.importorskip("scipy")
+    from anf.backends.scipy import SparseSolve
+
     nodes, members, supports = cantilever(8)
     loads = {"n8": {"mz": 0.75 * math.pi}}
     doc = declaration(nodes, members, supports, loads, steps=8)
