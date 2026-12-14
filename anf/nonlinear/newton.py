@@ -32,7 +32,6 @@ import math
 import platform
 
 import numpy as np
-import scipy.sparse
 
 from ..structures import StructureSolveError
 from .beam import (NonlinearBeamModel, canonical_nonlinear_input_hash,
@@ -358,7 +357,12 @@ def _solve_tangent(tangent, residual, sparse):
     classifies it as a declared mechanism on the run's first attempt.
     """
     if sparse is not None:
-        matrix = scipy.sparse.csr_matrix(tangent)
+        # The backend is only constructed where scipy exists, so the
+        # import stays inside the sparse branch and the base package run
+        # never needs it.
+        from scipy.sparse import csr_matrix
+
+        matrix = csr_matrix(tangent)
         matrix.eliminate_zeros()
         return sparse.solve(matrix, residual, structural=True)
     diagonal = np.diag(tangent)
@@ -392,4 +396,4 @@ def _versions():
     except PackageNotFoundError:
         package = "dev"
     return {"python": platform.python_version(), "numpy": np.__version__,
-            "scipy": scipy.__version__, "package": package}
+            "package": package}
