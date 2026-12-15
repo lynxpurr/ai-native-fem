@@ -232,6 +232,28 @@ the state unchanged to machine precision. Load control cannot trace past a
 limit point, and the solver reports that as non-convergence instead of
 shrinking the final load. [Nonlinear guide](docs/nonlinear-beam.md)
 
+## Trace past limit points with arc length
+
+Schema 1.14 adds continuation control to the same model domain: the
+spherical arc-length method with a secant predictor traces the
+equilibrium path past limit points and snap-through, rolling back to the
+last committed equilibrium on failure and making no load-target promise
+(a healthy trace that exhausts its step budget ends `converged`).
+
+```python
+from anf.nonlinear import follow_equilibrium_path
+
+result = follow_equilibrium_path(document)
+print(result.status, result.stopped_by, len(result.steps))
+print(result.load_factors[-1], result.steps[-1].constraint_residual)
+```
+
+The result carries one record per committed step (load factor, arc
+length, load increment, iterations, residual, constraint residual,
+displacement snapshot). [Methods: arc-length
+continuation](docs/methods.md) · [Finite-strain research
+boundary](docs/research/nonlinear-formulation.md)
+
 ## Solve an elastoplastic solid
 
 Schema 1.13 `plastic_solid` adds small-strain J2 plasticity on the solid
@@ -339,8 +361,10 @@ without it, and the service needs no extra.
   [Hex8 guide](docs/hex8.md)
 - **Geometrically nonlinear statics.** Schema 1.12 length-corrected
   corotational planar trusses and frames under conservative nodal loads,
-  load-stepped Newton with safeguard, halving and rollback. Python only,
-  with an in-memory result and per-level history.
+  load-stepped Newton with safeguard, halving and rollback, and schema
+  1.14 spherical arc-length continuation past limit points over the same
+  domain. Python only, with in-memory results (per-level history for load
+  control, a per-step path record for continuation).
   [Nonlinear guide](docs/nonlinear-beam.md)
 - **J2 plasticity.** Schema 1.13 small-strain associative von Mises
   plasticity with isotropic linear hardening on the solid block:
@@ -376,8 +400,11 @@ before announcement. [Validation record](docs/validation.md) ·
 
 Planned research lines, in rough order of dependence:
 
-- Arc-length path following and follower loads, so the nonlinear chassis
-  can trace past limit points and snap-through.
+- Follower loads and the finite-strain program — arc-length path
+  following (schema 1.14) already traces past limit points on the develop
+  line and lands with the next feature prerelease; the research boundary
+  to finite strain is recorded in the
+  [formulation research note](docs/research/nonlinear-formulation.md).
 - Finite-strain formulations and kinematic hardening beyond the
   small-strain isotropic J2 module.
 - Refined element formulations: MITC4 for clamped edges and general

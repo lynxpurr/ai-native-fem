@@ -160,6 +160,21 @@ options are part of the canonical input hash. The result carries the
 per-Gauss-point stress, plastic strain and equivalent plastic strain
 fields and is returned in memory, not an artifact.
 
+Schema 1.14 adds continuation control to `nonlinear_structure`
+declarations; use `anf.nonlinear.validate_continuation_model` and
+`anf.nonlinear.follow_equilibrium_path`. The model reuses the schema 1.12
+fields verbatim (named nodes, `truss2d`/`frame2d` members, zero-restraint
+supports, conservative nodal loads); the analysis block carries a
+`control` object — `type: "arc_length"`, `arc_length`, optional
+`min_arc_length`/`max_arc_length` (defaulting to a fixed step),
+`target_load_factor` (default 1.0), `max_steps` (default 500), and the
+1.12 chassis fields `residual_tolerance`, `max_iterations`,
+`max_halvings`. The control block is part of the canonical input hash.
+The result is an in-memory path record — one entry per committed step
+carrying the load factor, arc length, load increment, iteration count,
+residual, constraint residual and the full displacement — and is not an
+artifact.
+
 The reader checks model-derived array names, shapes, units and positions,
 then compares member lengths and NPY headers before loading numeric data.
 Arrays use C-order little-endian float64 in NPY 1.0 members of a single-volume
