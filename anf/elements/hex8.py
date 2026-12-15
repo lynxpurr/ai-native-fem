@@ -16,7 +16,8 @@ import math
 import numpy as np
 
 __all__ = ["ElementGeometryError", "Hex8Full", "MaterialRangeError",
-           "hex8_shape", "hex8_stiffness", "hex8_strain", "isotropic_d"]
+           "hex8_gauss_strain_operators", "hex8_shape", "hex8_stiffness",
+           "hex8_strain", "isotropic_d"]
 
 # 8-corner natural coordinates: bottom face counter-clockwise seen from +z,
 # then the top face with the same (xi, eta) signs (node 5 above node 1).
@@ -147,6 +148,19 @@ def hex8_stiffness(coordinates, d_matrix):
         b = _strain_displacement(physical)
         element += determinant * (b.T @ d_matrix @ b)
     return element
+
+
+def hex8_gauss_strain_operators(coordinates):
+    """Per-Gauss-point ``(B (6,24), detJ)`` pairs in the frozen 2x2x2 order.
+
+    Additive public helper (ANF-019 design record D29-5): the same strain
+    operators ``hex8_stiffness`` integrates, exposed so inelastic elements
+    share the frozen kinematics without touching the linear path.  The order
+    is the lexicographic ``(xi, eta, zeta)`` loop of ``_gauss_state`` and the
+    geometry rules (coincidence, finite, detJ floor) run eagerly.
+    """
+    return [(_strain_displacement(physical), determinant)
+            for _, physical, determinant in _gauss_state(coordinates)]
 
 
 def hex8_strain(coordinates, displacement, xi, eta, zeta):
