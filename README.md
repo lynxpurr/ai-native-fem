@@ -3,24 +3,48 @@
 ANF is a Python research package for finite element analysis of
 Euler–Bernoulli cantilevers, rectangular Reissner–Mindlin plates, planar
 trusses and frames, six-DOF spatial frames, flat composite fields,
-stiffened plates, solid blocks and geometrically nonlinear statics for the
-planar frames, with consistent-mass modal, harmonic and transient dynamics
-and linearized elastic buckling for the planar models. The `v0.1.0a19`
-research prerelease adds small-strain J2 plasticity: associative von Mises
-flow with isotropic linear hardening on the solid block (schema 1.13), an
-exact closed-form radial return with the consistent tangent, and the
-load-stepped Newton chassis with per-Gauss-point commit and rollback.
-[GitHub prerelease](https://github.com/lynxpurr/ai-native-fem/releases/tag/v0.1.0a19) ·
-[Release notes](docs/releases/0.1.0a19.md)
+laminated and stiffened plates, solid blocks and geometrically nonlinear
+statics for the planar frames, with consistent-mass modal, harmonic and
+transient dynamics, linearized elastic buckling for the planar models,
+small-strain J2 plasticity on the solid block and arc-length continuation
+past limit points for the planar models. The `v0.1.0a20` research
+prerelease ships the continuation module: the spherical arc-length
+constraint with a secant predictor and a quadratic corrector (schema
+1.14), tracing equilibrium paths past limit points and snap-through with
+rollback semantics and no load-target promise, plus the finite-strain
+research record.
+[GitHub prerelease](https://github.com/lynxpurr/ai-native-fem/releases/tag/v0.1.0a20) ·
+[Release notes](docs/releases/0.1.0a20.md)
+
+## What AI-native means here
+
+The package is built so that an agent — or a careful human — can compute,
+check and reproduce every result without reading the source first.
+
+- **One declaration, three interfaces.** A versioned JSON model produces
+  the same fingerprints and results through the Python API, the `anf`
+  command line and the local MCP server; an optional loopback HTTP service
+  queues the same solves as managed jobs.
+- **Verification is a first-class output.** Every solve reports
+  `verification_status` separately from completion, analytical anchors and
+  tested ranges live in the validation record, and known weak regimes
+  (thin-plate shear locking, slender or nearly incompressible solids) are
+  documented limitations rather than surprises.
+- **Evidence you can replay.** Results are versioned artifacts — a JSON
+  manifest with the input fingerprint and verification report plus NPZ
+  arrays — and mesh studies save a replayable report of every solve,
+  including the failures.
+- **A small, inspectable core.** NumPy is the only required dependency;
+  the SciPy sparse/dynamics path and the MCP/service extras are opt-in.
 
 ## Install
 
 Create and activate a virtual environment with Python 3.11 or newer.
-Download `ai_native_fem-0.1.0a19-py3-none-any.whl` from the prerelease and
+Download `ai_native_fem-0.1.0a20-py3-none-any.whl` from the prerelease and
 run this command from the directory containing the wheel.
 
 ```sh
-python -m pip install "./ai_native_fem-0.1.0a19-py3-none-any.whl"
+python -m pip install "./ai_native_fem-0.1.0a20-py3-none-any.whl"
 ```
 
 The base installation provides the Python API and the `anf` command. Pip
@@ -41,9 +65,9 @@ print(result.deflection[-1])  # approximately 0.0126984 m
 ### Command line
 
 Get the example inputs from the matching source distribution on the release
-page or the `v0.1.0a19` tag. Run these commands from the directory containing
+page or the `v0.1.0a20` tag. Run these commands from the directory containing
 `examples/`. Choose a fresh output directory each time you solve.
-[Tagged cantilever input](https://github.com/lynxpurr/ai-native-fem/blob/v0.1.0a19/examples/models/cantilever.json)
+[Tagged cantilever input](https://github.com/lynxpurr/ai-native-fem/blob/v0.1.0a20/examples/models/cantilever.json)
 
 ```sh
 anf validate examples/models/cantilever.json --json
@@ -165,6 +189,96 @@ compression lowers the stiffness and tension produces no positive factor. The
 result is a linear elastic bifurcation factor, not a capacity or a post-buckling
 path. [Buckling guide](docs/buckling.md)
 
+## Solve a solid block
+
+Schema 1.11 `solid_block` solves the linear elastic static response of one
+structured axis-aligned hexahedral block with fully integrated 8-node Hex8
+elements. Validate with `anf.model.validate_solid_model` and solve with
+`anf.solid.solve_solid`; these entries are Python-only.
+
+```python
+from anf.solid import recover_solid_field, solve_solid
+
+result = solve_solid(document)
+print(result.displacement.shape, result.reactions.shape)
+
+field = recover_solid_field(result)
+print(field.gauss_stress.shape, field.corner_stress.shape)
+```
+
+Stresses are recovered per element at the Gauss points and the corners and
+are never averaged across elements. Fully integrated hexahedra lock in
+slender bending-dominated and nearly incompressible regimes; the gates
+make that limitation visible instead of correcting it.
+[Hex8 guide](docs/hex8.md) · [Example](examples/solids/pressure_body_block.py)
+
+## Run a geometrically nonlinear analysis
+
+Schema 1.12 `nonlinear_structure` solves planar truss and frame models with
+length-corrected corotational members under conservative nodal loads.
+Load-stepped full-step Newton iterations with a displacement safeguard and
+level halving re-equilibrate the total load at every level, and a
+non-converged run rolls back to the last committed equilibrium instead of
+returning a mid-iteration state.
+
+```python
+from anf.nonlinear import solve_load_steps
+
+result = solve_load_steps(document)
+print(result.status, result.levels)
+print(result.member_end_actions[:1])
+```
+
+The kinematics are objective: a rigid rotation of the whole model leaves
+the state unchanged to machine precision. Load control cannot trace past a
+limit point, and the solver reports that as non-convergence instead of
+shrinking the final load. [Nonlinear guide](docs/nonlinear-beam.md)
+
+## Trace past limit points with arc length
+
+Schema 1.14 adds continuation control to the same model domain: the
+spherical arc-length method with a secant predictor traces the
+equilibrium path past limit points and snap-through, rolling back to the
+last committed equilibrium on failure and making no load-target promise
+(a healthy trace that exhausts its step budget ends `converged`). Get
+the entry points from the matching source distribution or the
+`v0.1.0a20` tag.
+
+```python
+from anf.nonlinear import follow_equilibrium_path
+
+result = follow_equilibrium_path(document)
+print(result.status, result.stopped_by, len(result.steps))
+print(result.load_factors[-1], result.steps[-1].constraint_residual)
+```
+
+The result carries one record per committed step (load factor, arc
+length, load increment, iterations, residual, constraint residual,
+displacement snapshot). [Methods: arc-length
+continuation](docs/methods.md) · [Finite-strain research
+boundary](docs/research/nonlinear-formulation.md)
+
+## Solve an elastoplastic solid
+
+Schema 1.13 `plastic_solid` adds small-strain J2 plasticity on the solid
+block: associative von Mises flow with isotropic linear hardening, an
+exact closed-form radial return and the consistent tangent that keeps the
+global Newton iteration quadratically convergent.
+
+```python
+from anf.nonlinear import solve_plastic_solid
+
+result = solve_plastic_solid(document)
+print(result.status, result.failed_level)
+print(result.gauss_equivalent_plastic_strain.shape)
+```
+
+Per-Gauss-point states commit only at converged levels and roll back with
+the level; perfect plasticity (`hardening_modulus: 0`) is legal and
+collapse fails clearly with a rolled-back state. The material-point update
+`anf.materials.update_small_strain` is importable on its own.
+[Plasticity guide](docs/small-strain-plasticity.md)
+
 ## Mesh studies and local MCP
 
 - Run a mesh convergence study to compare explicit grids and save a replayable
@@ -179,7 +293,7 @@ path. [Buckling guide](docs/buckling.md)
 Install the wheel with the `mcp` extra to enable the server.
 
 ```sh
-python -m pip install "./ai_native_fem-0.1.0a19-py3-none-any.whl[mcp]"
+python -m pip install "./ai_native_fem-0.1.0a20-py3-none-any.whl[mcp]"
 ```
 
 Configure your client to launch `anf-mcp --workspace PATH`. Use an existing
@@ -240,6 +354,27 @@ without it, and the service needs no extra.
 - **Elastic buckling.** Schema 1.6 planar models with a nodal preload,
   axial-force geometric stiffness, Euler anchors and positive load factors.
   Requires the `sparse` extra; Python-only. [Buckling guide](docs/buckling.md)
+- **Spatial frames.** Schema 1.7 two-node six-DOF members with Euler or
+  exact-interpolated Timoshenko bending, St. Venant torsion, local end
+  releases and rotational springs. Python only, with an in-memory result.
+  [Frame3D guide](docs/frame3d.md)
+- **Solid blocks.** Schema 1.11 structured axis-aligned hexahedral block
+  with fully integrated Hex8, face supports, prescribed displacements,
+  pressures and body force, and a per-element Gauss/corner stress recovery
+  that is never averaged. Python only, with an in-memory result.
+  [Hex8 guide](docs/hex8.md)
+- **Geometrically nonlinear statics.** Schema 1.12 length-corrected
+  corotational planar trusses and frames under conservative nodal loads,
+  load-stepped Newton with safeguard, halving and rollback, and schema
+  1.14 spherical arc-length continuation past limit points over the same
+  domain. Python only, with in-memory results (per-level history for load
+  control, a per-step path record for continuation).
+  [Nonlinear guide](docs/nonlinear-beam.md)
+- **J2 plasticity.** Schema 1.13 small-strain associative von Mises
+  plasticity with isotropic linear hardening on the solid block:
+  closed-form radial return, consistent tangent, per-Gauss-point commit
+  and rollback. Python only, with an in-memory result.
+  [Plasticity guide](docs/small-strain-plasticity.md)
 
 Use SI units. Dense assembly limits model size, and fine meshes can be
 poorly conditioned. The direct Python solvers raise `ArithmeticError` on
@@ -252,6 +387,35 @@ reports `verification_failed`. Automatic MITC4 reports check the equilibrium
 residual and report `solved_unverified` after a successful solve. The
 validation record documents the independent MITC4 comparisons and tested
 ranges. [Verification guide](docs/verification.md) · [Validation record](docs/validation.md)
+
+## Status and roadmap
+
+The package advances as a line of research prereleases — `v0.1.0a2`
+through `v0.1.0a20` so far — where each capability family is designed,
+verified and released behind its own gate: schemas 1.0–1.13, from the
+verified cantilever and MITC4 baseline through planar and spatial
+structures, modal, forced-dynamics and buckling analyses, composite,
+laminated and stiffened plates, solid blocks, geometric nonlinearity and
+J2 plasticity. Negative results stay published as documented limitations.
+Every release passes the same bar: independent verification anchors,
+three-platform install matrices and an anonymous download re-verification
+before announcement. [Validation record](docs/validation.md) ·
+[Release policy](docs/release-policy.md)
+
+Planned research lines, in rough order of dependence:
+
+- Follower loads and the finite-strain program — the research boundary
+  to finite strain is recorded in the
+  [formulation research note](docs/research/nonlinear-formulation.md).
+- Finite-strain formulations and kinematic hardening beyond the
+  small-strain isotropic J2 module.
+- Refined element formulations: MITC4 for clamped edges and general
+  quadrilaterals with independent verification.
+- Public datasets, reduced-order models and neural surrogates evaluated
+  against the same independent verification anchors as the direct
+  solvers.
+
+[Roadmap by version](docs/roadmap.md)
 
 ## Development and contribution
 
