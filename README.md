@@ -5,14 +5,16 @@ Euler–Bernoulli cantilevers, rectangular Reissner–Mindlin plates, planar
 trusses and frames, six-DOF spatial frames, flat composite fields,
 laminated and stiffened plates, solid blocks and geometrically nonlinear
 statics for the planar frames, with consistent-mass modal, harmonic and
-transient dynamics, linearized elastic buckling for the planar models and
-small-strain J2 plasticity on the solid block. The `v0.1.0a19`
-research prerelease ships that plasticity module: associative von Mises
-flow with isotropic linear hardening (schema 1.13), an exact closed-form
-radial return with the consistent tangent, and the load-stepped Newton
-chassis with per-Gauss-point commit and rollback.
-[GitHub prerelease](https://github.com/lynxpurr/ai-native-fem/releases/tag/v0.1.0a19) ·
-[Release notes](docs/releases/0.1.0a19.md)
+transient dynamics, linearized elastic buckling for the planar models,
+small-strain J2 plasticity on the solid block and arc-length continuation
+past limit points for the planar models. The `v0.1.0a20` research
+prerelease ships the continuation module: the spherical arc-length
+constraint with a secant predictor and a quadratic corrector (schema
+1.14), tracing equilibrium paths past limit points and snap-through with
+rollback semantics and no load-target promise, plus the finite-strain
+research record.
+[GitHub prerelease](https://github.com/lynxpurr/ai-native-fem/releases/tag/v0.1.0a20) ·
+[Release notes](docs/releases/0.1.0a20.md)
 
 ## What AI-native means here
 
@@ -38,11 +40,11 @@ check and reproduce every result without reading the source first.
 ## Install
 
 Create and activate a virtual environment with Python 3.11 or newer.
-Download `ai_native_fem-0.1.0a19-py3-none-any.whl` from the prerelease and
+Download `ai_native_fem-0.1.0a20-py3-none-any.whl` from the prerelease and
 run this command from the directory containing the wheel.
 
 ```sh
-python -m pip install "./ai_native_fem-0.1.0a19-py3-none-any.whl"
+python -m pip install "./ai_native_fem-0.1.0a20-py3-none-any.whl"
 ```
 
 The base installation provides the Python API and the `anf` command. Pip
@@ -63,9 +65,9 @@ print(result.deflection[-1])  # approximately 0.0126984 m
 ### Command line
 
 Get the example inputs from the matching source distribution on the release
-page or the `v0.1.0a19` tag. Run these commands from the directory containing
+page or the `v0.1.0a20` tag. Run these commands from the directory containing
 `examples/`. Choose a fresh output directory each time you solve.
-[Tagged cantilever input](https://github.com/lynxpurr/ai-native-fem/blob/v0.1.0a19/examples/models/cantilever.json)
+[Tagged cantilever input](https://github.com/lynxpurr/ai-native-fem/blob/v0.1.0a20/examples/models/cantilever.json)
 
 ```sh
 anf validate examples/models/cantilever.json --json
@@ -238,7 +240,9 @@ Schema 1.14 adds continuation control to the same model domain: the
 spherical arc-length method with a secant predictor traces the
 equilibrium path past limit points and snap-through, rolling back to the
 last committed equilibrium on failure and making no load-target promise
-(a healthy trace that exhausts its step budget ends `converged`).
+(a healthy trace that exhausts its step budget ends `converged`). Get
+the entry points from the matching source distribution or the
+`v0.1.0a20` tag.
 
 ```python
 from anf.nonlinear import follow_equilibrium_path
@@ -289,7 +293,7 @@ collapse fails clearly with a rolled-back state. The material-point update
 Install the wheel with the `mcp` extra to enable the server.
 
 ```sh
-python -m pip install "./ai_native_fem-0.1.0a19-py3-none-any.whl[mcp]"
+python -m pip install "./ai_native_fem-0.1.0a20-py3-none-any.whl[mcp]"
 ```
 
 Configure your client to launch `anf-mcp --workspace PATH`. Use an existing
@@ -387,7 +391,7 @@ ranges. [Verification guide](docs/verification.md) · [Validation record](docs/v
 ## Status and roadmap
 
 The package advances as a line of research prereleases — `v0.1.0a2`
-through `v0.1.0a19` so far — where each capability family is designed,
+through `v0.1.0a20` so far — where each capability family is designed,
 verified and released behind its own gate: schemas 1.0–1.13, from the
 verified cantilever and MITC4 baseline through planar and spatial
 structures, modal, forced-dynamics and buckling analyses, composite,
@@ -400,9 +404,7 @@ before announcement. [Validation record](docs/validation.md) ·
 
 Planned research lines, in rough order of dependence:
 
-- Follower loads and the finite-strain program — arc-length path
-  following (schema 1.14) already traces past limit points on the develop
-  line and lands with the next feature prerelease; the research boundary
+- Follower loads and the finite-strain program — the research boundary
   to finite strain is recorded in the
   [formulation research note](docs/research/nonlinear-formulation.md).
 - Finite-strain formulations and kinematic hardening beyond the
