@@ -7,7 +7,7 @@ input normalization, load-scale-independent residuals, numeric range failures
 and rejection of non-finite or unbalanced solutions: 67 cases in total, passing
 in both Linux environments. CI builds distributions and
 runs tests against the installed wheel outside the checkout.
-This record covers the tested prototype and the additions through 0.1.0a18. It
+This record covers the tested prototype and the additions through 0.1.0a19. It
 does not certify another development version of ANF. See [methods](methods.md) for
 equations and restrictions.
 
@@ -376,6 +376,7 @@ frozen design vectors bit for bit on the design environment; the public
 solve is bit-identical to the design probe's dense pipeline on identical
 inputs. The result stays `solved_unverified`.
 
+
 ## Nonlinear 2D frames
 
 `tests/test_nonlinear_beam.py` exercises schema 1.12 through the public
@@ -403,9 +404,32 @@ schema 1.6 linearized elastic buckling, schema 1.7 spatial frame statics
 statics (membrane plus plate bending), schema 1.9 laminated plate statics
 (coupled FSDT), schema 1.10 stiffened plate statics (eccentric beam ribs,
 exact ties), schema 1.11 solid block statics (fully integrated Hex8 on a
-structured axis-aligned block) and schema 1.12 geometrically nonlinear
+structured axis-aligned block), schema 1.12 geometrically nonlinear
 planar frame statics (corotational members under conservative nodal loads)
-are the tested application families.
+and schema 1.13 J2 plastic solid statics (small-strain associative
+plasticity on the block) are the tested application families.
 The tests do not certify arbitrary inputs or engineering use. Dense assembly
 also restricts model size; the sparse backend does not remove the declared
 limits.
+
+## J2 plastic solids
+
+`tests/test_j2.py` and `tests/test_plastic_solid.py` exercise the
+material point and schema 1.13 through the public entries. The battery
+freezes the design-record anchors: uniaxial tension/unload/reverse/
+reload against the piecewise-linear closed form with the isotropic
+reverse-yield radius and the exact plastic-work identity, the
+perfect-plasticity plateau, proportional multi-axial radial paths,
+finite-difference consistency of the consistent tangent with the
+roundoff floor, elastic-limit continuity with the one-sided loading
+slope `(4G/3) H/(3G+H)`, the state immutability contract, element
+tangent and rigid-mode checks through the public hex8 strain operators
+(bit-identical to the stiffness assembly), elastic parity with the
+linear solid solver, the closed-form uniform plastic load-displacement
+curve, the perfect-plastic limit load with end-state failure and
+bit-identical rollback replay, step-path independence for proportional
+loading, the iteration budget and the first-order algorithmic energy
+bookkeeping. Frozen thresholds execute unchanged; per-Gauss-point
+analytic deviations are bounded by the propagated runtime residual gate
+(recorded as an implementation-era calibration). Results stay
+`solved_unverified`.

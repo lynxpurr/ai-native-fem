@@ -148,6 +148,18 @@ the load levels and iteration budget (`steps`, `residual_tolerance`,
 `max_iterations`, `max_halvings`) and is part of the canonical input hash.
 The result is returned in memory and is not an artifact.
 
+Schema 1.13 adds `plastic_solid` declarations; use
+`anf.nonlinear.validate_plastic_solid_model` and
+`anf.nonlinear.solve_plastic_solid`. The model reuses the schema 1.11
+solid-block fields with the J2 material block (`kind: "j2"`,
+`yield_stress`, `hardening_modulus` defaulting to 0 = perfect
+plasticity). The analysis block follows schema 1.12 (`steps`,
+`residual_tolerance`, `max_iterations`, `max_halvings`) and the level
+ladder scales loads and prescribed displacement values together; the
+options are part of the canonical input hash. The result carries the
+per-Gauss-point stress, plastic strain and equivalent plastic strain
+fields and is returned in memory, not an artifact.
+
 The reader checks model-derived array names, shapes, units and positions,
 then compares member lengths and NPY headers before loading numeric data.
 Arrays use C-order little-endian float64 in NPY 1.0 members of a single-volume
