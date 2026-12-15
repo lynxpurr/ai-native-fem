@@ -1,5 +1,7 @@
-"""Constitutive laws for the plane-stress membrane and flat composite fields."""
+"""Constitutive laws: plane-stress laminate fields and J2 plasticity."""
 
+from .j2 import (J2Material, MaterialInputError, MaterialState,
+                 MaterialUpdate, update_small_strain)
 from .plane_stress import (
     PlaneStressMaterial,
     reduced_stiffness,
@@ -9,9 +11,14 @@ from .plane_stress import (
 )
 
 __all__ = [
+    "J2Material",
+    "MaterialInputError",
+    "MaterialState",
+    "MaterialUpdate",
     "PlaneStressMaterial",
     "reduced_stiffness",
     "rotated_stiffness",
     "stability_violation",
+    "update_small_strain",
     "voigt_rotations",
 ]

@@ -52,11 +52,14 @@ and research workflow:
 The CLI and MCP accept schema 1.0 and 1.1 single-solve declarations. Schema
 1.2/1.3 batch runs, parameter studies and native mesh import are Python
 interfaces. The package stays small-displacement outside the planar frame family:
-3D beam-solid coupling, shells, unstructured or imported solid meshes and
-nonlinear materials are not included. Geometric nonlinearity is included
-for planar truss/frame models under conservative nodal loads (schema 1.12);
-arc-length path following, follower loads and finite-strain materials
-remain out. Harmonic and transient dynamics are Python-only (see below).
+3D beam-solid coupling, shells and unstructured or imported solid meshes
+are not included. Geometric nonlinearity is included for planar truss/frame
+models under conservative nodal loads (schema 1.12); nonlinear materials
+are included for small-strain J2 plasticity on the solid block (schema
+1.13, associative flow, isotropic linear hardening, closed-form radial
+return). Arc-length path following, follower loads, finite-strain
+formulations and kinematic hardening remain out. Harmonic and transient
+dynamics are Python-only (see below).
 
 ## Modal analysis in 0.1.0a6
 
