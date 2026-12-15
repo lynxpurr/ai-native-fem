@@ -257,3 +257,28 @@ Non-finite calculations, a singular constrained system or a free-DOF relative
 residual above `1e-8` raise `ArithmeticError`. The residual divides by the actual
 free-load norm, with scaling to avoid overflow/underflow; zero load requires
 zero free imbalance. Invalid input raises `ValueError`.
+
+
+## J2 plastic solids
+
+The plastic solid solver (schema 1.13) carries small-strain associative
+J2 plasticity on the solid block: additive strain split, von Mises yield
+with isotropic linear hardening, and an exact closed-form radial return
+with `delta_lambda = f_tr / (3G + H)` — the closest-point projection for
+this class needs no local iteration and its normalization is safe by
+construction. The global Newton iteration linearizes through the
+consistent (algorithmic) tangent in closed form, preserving quadratic
+convergence; the elastic branch is the elastic matrix itself. The
+chassis is the nonlinear-frame discipline applied to solids: total-load
+equilibrium per level, full steps with a displacement-blowup safeguard
+and a stall counter, halving retry, the end-state rule (a final level
+delivered short of the request — e.g. past a perfect-plastic limit point
+— is a failure, not a shrunken success) and rollback to the last true
+equilibrium with per-Gauss-point states committed only at converged
+levels. The residual is normalized by the level's initial imbalance,
+which reduces to the load-increment norm under pure load control and
+stays well-defined under prescribed-displacement control. Energy
+bookkeeping reports the elastic strain energy, the exact algorithmic
+increment work (whose excess over the path work closes first-order in
+the ladder) and the trapezoid external work as parallel record
+quantities. See [Small-strain plasticity](small-strain-plasticity.md).
