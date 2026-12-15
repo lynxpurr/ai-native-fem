@@ -112,3 +112,13 @@ document = {
 result = solve_load_steps(document)
 assert result.status == "converged"
 ```
+
+## Arc-length continuation
+
+Load control cannot pass a limit point: subdivision stalls just below it
+and the run fails clearly with the state rolled back. Schema 1.14 adds
+arc-length continuation over the same model domain for tracing the
+equilibrium path past limit points and snap-through; see
+[Methods: arc-length continuation](methods.md) and
+[Model format: schema 1.14](model-format.md). Load control remains the
+schema 1.12 entry.

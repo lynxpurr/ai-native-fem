@@ -433,3 +433,22 @@ bookkeeping. Frozen thresholds execute unchanged; per-Gauss-point
 analytic deviations are bounded by the propagated runtime residual gate
 (recorded as an implementation-era calibration). Results stay
 `solved_unverified`.
+
+## Arc-length continuation
+
+`tests/test_continuation.py` exercises schema 1.14 through the public
+entries. The battery freezes the design-record anchors: the von Mises
+truss closed-form path at every committed point, the analytic limit
+point `Ln^3 = L b^2` and both branch turning points `w = h +- c*`,
+rigid-rotation invariance of the whole trace (fixed step sizes keep the
+two runs aligned), an in-test displacement-control cross-check on the
+moment-resisting shallow arch (an independent control law; a
+pin-jointed bar chain is a mechanism, so bending members are the correct
+arch model), step independence across halved step sizes, cross-chassis
+agreement with the load-stepping solver on the monotone branch, the
+spherical-constraint residual at every committed step, conservative
+energy closure improving with the step size, rollback and budget
+negatives with bit-identical duplicate runs, sparse parity, and the
+schema 1.14 validation and hashing contracts. Vertex-resolution,
+interpolation and trapezoid readings are calibration bounds (parallel
+metrics, no gates). Results stay `solved_unverified`.

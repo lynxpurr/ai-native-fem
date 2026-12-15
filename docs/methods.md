@@ -282,3 +282,28 @@ bookkeeping reports the elastic strain energy, the exact algorithmic
 increment work (whose excess over the path work closes first-order in
 the ladder) and the trapezoid external work as parallel record
 quantities. See [Small-strain plasticity](small-strain-plasticity.md).
+
+## Arc-length continuation
+
+The continuation solver (schema 1.14) traces the equilibrium path of the
+corotational planar models past limit points. The constraint is the
+sphere `||S du||^2 + psi^2 dlam^2 = dl^2` on the nonlinear-frame residual
+metric `S` (rotations folded by the longest member length), with the load
+scale `psi = ||S K0^-1 R||` derived from the model's own initial linear
+predictor — no user knob. The predictor is a secant along the previous
+committed increment (the first step uses the tangent direction), which
+keeps its direction through load-factor turning points where the
+displacement increment degenerates; the corrector poses the constrained
+Newton step as a quadratic in the load-factor increment and picks the
+root by the cosine rule, failing the step when the sphere misses the
+path. The arc length only grows on fast steps; shrinking is triggered by
+actual step failures (halving retry with rollback to the last committed
+equilibrium), and the residual is normalized by the step-start predictor
+imbalance. Arc length makes no load-target promise: a healthy trace that
+exhausts its step budget ends `converged` with
+`stopped_by="step_budget"`, while `non_converged` is a solver failure
+with the state rolled back. A limit-point tangent singularity is a step
+event here — the attempt halves and retries — and the sparse tangent
+path skips the SPD structural gate because continuation tangents are
+legitimately indefinite. The finite-strain research boundary is recorded
+in [Nonlinear formulation research](research/nonlinear-formulation.md).
