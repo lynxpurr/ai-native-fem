@@ -76,7 +76,6 @@
     "MANIFEST.in",
     "README.md",
     "SECURITY.md",
-    "anf/materials/j2.py",
     "benchmarks/sparse_scaling.py",
     "docs/buckling.md",
     "docs/cli.md",
