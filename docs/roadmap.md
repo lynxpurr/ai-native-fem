@@ -1,8 +1,9 @@
 # Research roadmap
 
-The current package is a classical, isotropic beam, rectangular plate and
-planar structure research baseline. The sections below record the capabilities
-by version and outline future research. See
+The package covers beams, rectangular plates, planar and spatial frames,
+composite, laminated and stiffened plates, solid blocks, geometrically
+nonlinear statics and small-strain plasticity. The sections below record
+the capabilities by version and outline future research. See
 [CONTRIBUTING](../CONTRIBUTING.md) for contributions.
 
 ## Maintenance iteration
@@ -198,7 +199,7 @@ laminate plate stays in schema 1.9; crossing rib directions, duplicate
 lines, beam-solid coupling, curved shells and multi-interface constraint
 DAGs remain out of scope.
 
-## Solid blocks in 0.1.0a18
+## Solid blocks in 0.1.0a17
 
 Schema 1.11 adds one structured axis-aligned hexahedral block of fully
 integrated 8-node Hex8 elements under small-strain linear elasticity:
@@ -215,6 +216,40 @@ the limitation, and nu approaching 0.5 has a measured residual-gate
 failure boundary. Imported meshes, mixed cell types, orthotropic or
 laminated 3D and any stabilization coefficient remain out of scope.
 
+## Geometrically nonlinear statics in 0.1.0a18
+
+Schema 1.12 adds geometrically nonlinear statics for planar truss and
+frame models under conservative nodal loads:
+
+- length-corrected corotational members whose deformation measures are the
+  chord stretch and the relative end rotations, objective to machine
+  precision under rigid rotation, with the curvature bulge keeping bent
+  members free of spurious membrane locking;
+- load-stepped full-step Newton with a displacement safeguard, level
+  halving and rollback to the last committed equilibrium; a final level
+  committed short of the request is a clear non-convergence;
+- an in-memory result with a per-level iteration history and member end
+  actions that never claims verification.
+
+Follower loads, member line loads, end releases, 3D members, finite strain
+and arc-length path following remain separate designs.
+
+## Small-strain J2 plasticity in 0.1.0a19
+
+Schema 1.13 adds small-strain associative von Mises plasticity with
+isotropic linear hardening on the schema 1.11 solid block:
+
+- an exact closed-form radial return whose consistent (algorithmic)
+  tangent keeps the global Newton iteration quadratically convergent;
+- the nonlinear-beam chassis discipline — total-load equilibrium per
+  level, safeguarded steps, halving and rollback — with per-Gauss-point
+  state commit and rollback;
+- an in-memory result with Gauss-point stress and plastic-strain fields
+  and energy bookkeeping.
+
+Finite strain, kinematic hardening, plane-stress J2 and arc-length path
+following remain separate designs.
+
 ## Plate research
 
 The rectangular MITC4 implementation covers hard simply supported edges under
@@ -224,3 +259,15 @@ requires separate derivation and independent verification.
 
 Additional material models, shells and higher-order formulations require separate
 source review, mathematical specification and validation before inclusion.
+
+## Planned research
+
+- **Advanced nonlinearity.** Arc-length path following and follower loads
+  for post-limit and snap-through response on the nonlinear chassis.
+- **Beyond small strain.** Finite-strain formulations and kinematic
+  hardening, extending the corotational members and the J2 module.
+- **Refined elements.** MITC4 for clamped edges and general quadrilaterals
+  with independent verification.
+- **Data and surrogates.** Public datasets, reduced-order models and
+  neural surrogates evaluated against the same independent verification
+  anchors as the direct solvers.
