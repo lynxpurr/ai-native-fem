@@ -250,6 +250,26 @@ isotropic linear hardening on the schema 1.11 solid block:
 Finite strain, kinematic hardening, plane-stress J2 and arc-length path
 following remain separate designs.
 
+## Arc-length continuation in 0.1.0a20
+
+Schema 1.14 adds continuation control to the planar nonlinear models:
+
+- the spherical (Crisfield) constraint on the nonlinear-frame residual
+  metric with the model-derived load scale
+  `psi = ||S K0^-1 R||` (no user knob), satisfied to machine precision
+  at every committed step;
+- a secant predictor (tangent first step) that keeps its direction
+  through load-factor turning points, and a quadratic corrector with the
+  cosine root rule — a negative discriminant fails the step;
+- grow-only step-size adaptivity with failure-triggered shrinking,
+  halving retry and rollback; arc length makes no load-target promise
+  (a healthy trace that exhausts its step budget ends `converged`);
+- an in-memory per-step path record and the finite-strain research
+  record (`docs/research/nonlinear-formulation.md`).
+
+Follower loads, bifurcation branch switching, plastic-softening tracing
+and the finite-strain combination remain separate designs.
+
 ## Plate research
 
 The rectangular MITC4 implementation covers hard simply supported edges under
@@ -262,8 +282,9 @@ source review, mathematical specification and validation before inclusion.
 
 ## Planned research
 
-- **Advanced nonlinearity.** Arc-length path following and follower loads
-  for post-limit and snap-through response on the nonlinear chassis.
+- **Advanced nonlinearity.** Follower loads for post-limit response on
+  the continuation chassis (arc-length path following shipped with
+  0.1.0a20); the finite-strain program per the research record.
 - **Beyond small strain.** Finite-strain formulations and kinematic
   hardening, extending the corotational members and the J2 module.
 - **Refined elements.** MITC4 for clamped edges and general quadrilaterals
