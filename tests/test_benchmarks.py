@@ -1,5 +1,6 @@
 """Battery for the benchmark case registry, path queries and schema 1.2 reports."""
 
+import numpy as np
 import pytest
 
 from anf.benchmarks import (
@@ -9,6 +10,8 @@ from anf.benchmarks import (
     validate_case_references, validate_catalogue_consistency,
 )
 from anf.model import ModelValidationError
+from anf.nonlinear import follow_equilibrium_path, validate_continuation_model
+from anf.nonlinear.continuation import ContinuationResult, ContinuationStep
 from anf.verification import REFERENCE_REGISTRY, ReferenceKind, ReferenceRecord
 
 BEAM_ID = "cantilever.closed-form.v1"
@@ -44,6 +47,7 @@ def modal_case(**overrides):
             BenchmarkObservable("root_moment", "N·m", "root", "counterclockwise"),
         ),
         reference_ids=(BEAM_ID,),
+        reference_spectrum=((10.0,), (20.0,)),
     )
     fields.update(overrides)
     return BenchmarkCase(**fields)
@@ -67,6 +71,8 @@ def continuation_case(**overrides):
                                           "loaded node, d = -uy/L",
                                           "downward positive"),),
         reference_ids=(_EXTERNAL.id,),
+        path_query=PathQuery(kind=QueryKind.CROSSING, quantity=LoadFactor(),
+                             target=18.552, direction=QueryDirection.DECREASING),
     )
     fields.update(overrides)
     return BenchmarkCase(**fields)
@@ -325,3 +331,340 @@ def test_catalogue_and_registry_stay_consistent():
     assert CATALOGUE["nafems.p18-tnsb-r3.fv2"].status is CaseStatus.CANDIDATE
     assert CATALOGUE["nafems.nnb-r1.nl7"].status is CaseStatus.CANDIDATE
     assert BEAM_ID in REFERENCE_REGISTRY
+
+
+# ---------------------------------------------------------------- machinery (PR C)
+
+TRACE_MODEL = validate_continuation_model({
+    "schema_version": "1.14", "problem_type": "nonlinear_structure",
+    "units": {"force": "N", "length": "m", "stress": "Pa"},
+    "model": {
+        "nodes": {"A": [-1.0, 0.0], "B": [0.0, 1.0], "C": [1.0, 0.0]},
+        "members": {"l": {"i": "A", "j": "B", "kind": "truss2d",
+                          "young_modulus": 1.0, "area": 1.0e6},
+                    "r": {"i": "C", "j": "B", "kind": "truss2d",
+                          "young_modulus": 1.0, "area": 1.0e6}},
+        "supports": {"A": {"ux": 0.0, "uy": 0.0}, "C": {"ux": 0.0, "uy": 0.0}}},
+    "loads": {"nodal": {"B": {"fy": -1000.0}}},
+    "analysis": {"control": {"type": "arc_length", "arc_length": 0.05}},
+})
+
+
+def fake_trace(pairs, *, status="converged", stopped_by="load_factor"):
+    steps = tuple(ContinuationStep(load, 0.05, 0.0, 2, 1e-12, 1e-12,
+                                   np.array([ux, uy]))
+                  for load, ux, uy in pairs)
+    return ContinuationResult(
+        model=TRACE_MODEL, status=status, stopped_by=stopped_by,
+        load_factors=tuple(step.load_factor for step in steps), steps=steps,
+        displacement=steps[-1].displacement, reactions=np.zeros(4),
+        member_end_actions=np.zeros(8), strain_energy=0.0, external_work=0.0,
+        relative_residual=1e-13, psi=1.0, failure_reason=None, warnings=(),
+        versions={"anf": "test"}, input_hash="c" * 64)
+
+
+def spectrum_case(**overrides):
+    fields = dict(
+        case_id="nafems.p18-tnsb-r3.fv2.v1",
+        catalogue_id="nafems.p18-tnsb-r3.fv2", analysis="modal",
+        publication="NAFEMS P18 (TNSB)", revision="3", test_id="FV2",
+        variant="synthetic spectrum anchor",
+        source_location="ANF-029 machinery battery",
+        reconstruction="synthetic computed spectrum",
+        selection_rule="reference-side clusters, count-preserving monotone assignment",
+        observables=(BenchmarkObservable("frequency", "Hz", "modes", "ascending"),),
+        reference_ids=(BEAM_ID,),
+        reference_spectrum=((10.0,), (20.0, 20.0), (30.0,)),
+        comparison_thresholds=(("frequency", 0.02),),
+    )
+    fields.update(overrides)
+    return BenchmarkCase(**fields)
+
+
+def modal_result(frequencies, *, truncated=False):
+    from anf.dynamics import ModalResult
+    count = len(frequencies)
+    frequencies = np.asarray(frequencies, dtype=float)
+    return ModalResult(
+        model=object(), eigenvalues=(2.0 * np.pi * frequencies) ** 2,
+        omega_rad_s=2.0 * np.pi * frequencies, frequencies_hz=frequencies,
+        modes=np.zeros((3, count)), dof_labels=("a_ux", "a_uy", "a_rz")[:3],
+        residuals=np.zeros(count), rigid_mode_count=0, truncated=truncated,
+        diagnostics=(), versions={"anf": "test"}, input_hash="b" * 64)
+
+
+def path_case(**overrides):
+    fields = dict(
+        case_id="nafems.nnb-r1.nl7.v1", catalogue_id="nafems.nnb-r1.nl7",
+        analysis="continuation", publication="NAFEMS NNB", revision="1",
+        test_id="NL7", variant="synthetic path anchor",
+        source_location="ANF-029 machinery battery",
+        reconstruction="synthetic committed steps over a validated two-bar model",
+        selection_rule="declared query frozen before the trace",
+        observables=(BenchmarkObservable("d_load_point", "m", "node B, uy",
+                                          "downward negative", node="B",
+                                          component="uy"),),
+        reference_ids=(_EXTERNAL.id,),
+        reference_values=(("d_load_point", -1.5),),
+        comparison_thresholds=(("d_load_point", 0.05),),
+        path_query=PathQuery(kind=QueryKind.CROSSING, quantity=LoadFactor(),
+                             target=1.5, direction=QueryDirection.INCREASING),
+    )
+    fields.update(overrides)
+    return BenchmarkCase(**fields)
+
+
+def test_cluster_assignment_is_count_preserving_and_reports_spread():
+    from anf.benchmarks import compare_spectrum
+    case = spectrum_case()
+    report = compare_spectrum(modal_result([9.9, 19.8, 20.2, 30.05]), case)
+    assert [check.observed for check in report.checks] == [9.9, 20.2, 30.05]
+    assert [check.outcome for check in report.checks] == ["pass"] * 3
+    assert report.checks[0].error == pytest.approx(0.01)
+    assert report.checks[1].error == pytest.approx(0.01)
+    assert report.checks[1].reference == 20.0
+    assert any("cluster2: multiplicity=2 spread=0.02" in warning
+               for warning in report.warnings)
+    assert any("mode_shapes_unchecked" in warning for warning in report.warnings)
+
+
+def test_missing_cluster_member_or_truncated_spectrum_blocks():
+    from anf.benchmarks import compare_spectrum
+    case = spectrum_case()
+    short = compare_spectrum(modal_result([9.9, 19.8, 20.2]), case)
+    assert short.checks == ()
+    assert any("cluster_membership_incomplete" in w for w in short.warnings)
+    assert short.verification_status == "solved_unverified"
+    cut = compare_spectrum(modal_result([9.9, 19.8, 20.2, 30.05],
+                                        truncated=True), case)
+    assert cut.checks == ()
+    assert any("spectrum_truncated" in w for w in cut.warnings)
+
+
+def test_extra_modes_are_recorded_without_penalty():
+    from anf.benchmarks import compare_spectrum
+    report = compare_spectrum(
+        modal_result([9.9, 19.8, 20.2, 30.05, 41.0]), spectrum_case())
+    assert len(report.checks) == 3
+    assert all(check.outcome == "pass" for check in report.checks)
+    assert any("lie beyond the reference spectrum" in w for w in report.warnings)
+
+
+def test_undeclared_threshold_leaves_the_comparison_unrun():
+    from anf.benchmarks import compare_spectrum
+    report = compare_spectrum(
+        modal_result([9.9, 19.8, 20.2, 30.05]),
+        spectrum_case(comparison_thresholds=()))
+    assert report.checks == ()
+    assert any("comparison_threshold_not_declared" in w for w in report.warnings)
+
+
+def test_cluster_failure_fails_the_check_not_the_solve():
+    from anf.benchmarks import compare_spectrum
+    report = compare_spectrum(
+        modal_result([12.0, 19.8, 20.2, 30.05]), spectrum_case())
+    assert report.solve_status == "solved"
+    assert report.checks[0].outcome == "fail"
+
+
+def test_crossing_extraction_interpolates_both_series():
+    from anf.benchmarks import extract_path_events
+    trace = fake_trace([(0.5, 0.0, -0.5), (1.0, 0.0, -1.0), (2.0, 0.0, -2.0),
+                        (3.0, 0.0, -3.0)])
+    query = PathQuery(kind=QueryKind.CROSSING, quantity=LoadFactor(), target=1.5)
+    candidates, warnings = extract_path_events(
+        trace, query, observe=NodeDisplacement("B", "uy"))
+    assert warnings == ()
+    (candidate,) = candidates
+    assert (candidate.bracket_low, candidate.bracket_high) == (2, 3)
+    assert candidate.fraction == pytest.approx(0.5)
+    assert candidate.load_factor == pytest.approx(1.5)
+    assert candidate.value == pytest.approx(1.5)
+    assert candidate.displacement == pytest.approx(-1.5)
+    assert candidate.direction is QueryDirection.INCREASING
+
+
+def test_ambiguous_request_declines_the_verdict_and_lists_candidates():
+    from anf.benchmarks import compare_path_observation
+    trace = fake_trace([(0.5, 0.0, -0.25), (2.0, 0.0, -1.0), (1.0, 0.0, -2.0),
+                        (2.0, 0.0, -3.0)])
+    report = compare_path_observation(trace, path_case(path_query=PathQuery(
+        kind=QueryKind.CROSSING, quantity=LoadFactor(), target=1.5,
+        direction=QueryDirection.INCREASING, segment="whole")))
+    assert report.verification_status == "solved_unverified"
+    assert len(report.candidates) == 2
+    assert report.checks[-1].outcome == "no_unique_match"
+    assert report.checks[-1].reference == -1.5
+    assert any("no_unique_match" in w for w in report.warnings)
+    assert report.query.occurrence is None
+
+
+def test_declared_occurrence_selects_without_proximity():
+    from anf.benchmarks import compare_path_observation
+    trace = fake_trace([(0.5, 0.0, -0.25), (2.0, 0.0, -1.0), (1.0, 0.0, -2.0),
+                        (2.0, 0.0, -3.0)])
+    case = path_case(path_query=PathQuery(
+        kind=QueryKind.CROSSING, quantity=LoadFactor(), target=1.5,
+        direction=QueryDirection.INCREASING, segment="whole", occurrence=2))
+    report = compare_path_observation(trace, case)
+    (check,) = report.checks
+    assert check.observed == pytest.approx(-2.5)
+    assert check.outcome == "fail"
+
+
+def test_target_outside_the_committed_path_and_step_budget_traces():
+    from anf.benchmarks import compare_path_observation
+    unreachable = compare_path_observation(
+        fake_trace([(0.5, 0.0, -0.5), (1.0, 0.0, -1.0)]),
+        path_case(path_query=PathQuery(kind=QueryKind.CROSSING,
+                                       quantity=LoadFactor(), target=99.0)))
+    assert unreachable.checks == ()
+    assert any("outside_committed_path" in w for w in unreachable.warnings)
+    assert unreachable.verification_status == "solved_unverified"
+    budget = compare_path_observation(
+        fake_trace([(0.5, 0.0, -0.5), (1.0, 0.0, -1.0)], stopped_by="step_budget"),
+        path_case(path_query=PathQuery(kind=QueryKind.CROSSING,
+                                       quantity=LoadFactor(), target=99.0)))
+    assert budget.solve_status == "solved"
+    assert any("outside_committed_path" in w for w in budget.warnings)
+
+
+def test_non_converged_trace_is_not_run():
+    from anf.benchmarks import compare_path_observation
+    report = compare_path_observation(
+        fake_trace([(0.5, 0.0, -0.5), (1.0, 0.0, -1.0)], status="non_converged",
+                   stopped_by="failure"),
+        path_case())
+    assert report.solve_status == "numerical_failure"
+    assert report.verification_status == "not_run"
+    assert report.candidates == ()
+
+
+def test_boundary_samples_and_plateaus_have_defined_behaviour():
+    from anf.benchmarks import extract_path_events
+    boundary = fake_trace([(0.5, 0.0, -0.5), (1.0, 0.0, -1.0), (2.0, 0.0, -2.0)])
+    candidates, warnings = extract_path_events(
+        boundary, PathQuery(kind=QueryKind.CROSSING, quantity=LoadFactor(),
+                            target=1.0))
+    assert warnings == ()
+    assert len(candidates) == 1
+    assert candidates[0].fraction == 0.0
+    plateau = fake_trace([(0.5, 0.0, -0.5), (1.0, 0.0, -1.0), (1.5, 0.0, -2.0),
+                          (1.5, 0.0, -3.0), (2.0, 0.0, -4.0)])
+    candidates, warnings = extract_path_events(
+        plateau, PathQuery(kind=QueryKind.CROSSING, quantity=LoadFactor(),
+                           target=1.5))
+    assert len(candidates) == 1
+    assert candidates[0].fraction == 0.0
+    assert any("unresolved_plateau" in w for w in warnings)
+
+
+def test_peak_queries_read_the_sampled_extremum():
+    from anf.benchmarks import compare_path_observation, extract_path_events
+    trace = fake_trace([(0.5, 0.0, -0.5), (1.0, 0.0, -1.0), (2.0, 0.0, -2.0),
+                        (1.5, 0.0, -3.0), (2.5, 0.0, -4.0)])
+    candidates, _ = extract_path_events(
+        trace, PathQuery(kind=QueryKind.PEAK, quantity=LoadFactor(), turn=1))
+    (candidate,) = candidates
+    assert candidate.load_factor == pytest.approx(2.0)
+    assert candidate.value == pytest.approx(2.0)
+    assert candidate.displacement is None
+    case = path_case(
+        observables=(BenchmarkObservable("d_load_point", "m", "node B", "down",
+                                          node="B", component="uy"),
+                     BenchmarkObservable("load_factor", "1", "trace", "positive")),
+        reference_values=(("d_load_point", -2.0), ("load_factor", 2.0)),
+        comparison_thresholds=(("d_load_point", 0.05), ("load_factor", 0.05)),
+        path_query=PathQuery(kind=QueryKind.PEAK, quantity=LoadFactor(), turn=1))
+    report = compare_path_observation(trace, case)
+    assert {check.observable: check.outcome for check in report.checks} == {
+        "d_load_point": "pass", "load_factor": "pass"}
+    assert any("peak_bracketed_by_steps" in w for w in report.warnings)
+
+
+def test_node_component_observation_maps_through_the_model():
+    from anf.benchmarks import extract_path_events
+    query = PathQuery(kind=QueryKind.CROSSING, quantity=NodeDisplacement("B", "uy"),
+                      target=-1.5)
+    candidates, _ = extract_path_events(
+        fake_trace([(0.5, 0.0, -0.5), (1.0, 0.0, -1.0), (2.0, 0.0, -2.0)]), query)
+    (candidate,) = candidates
+    assert candidate.load_factor == pytest.approx(1.5)
+    assert candidate.value == pytest.approx(-1.5)
+    with pytest.raises(ValueError, match="restrained"):
+        extract_path_events(fake_trace([(0.5, 0.0, -0.5), (1.0, 0.0, -1.0)]),
+                            PathQuery(kind=QueryKind.CROSSING,
+                                      quantity=NodeDisplacement("A", "ux"),
+                                      target=0.5))
+    with pytest.raises(ValueError, match="declared node"):
+        extract_path_events(fake_trace([(0.5, 0.0, -0.5), (1.0, 0.0, -1.0)]),
+                            PathQuery(kind=QueryKind.CROSSING,
+                                      quantity=NodeDisplacement("Z", "uy"),
+                                      target=0.5))
+
+
+def test_real_trace_feeds_the_extraction():
+    trace = follow_equilibrium_path({
+        "schema_version": "1.14", "problem_type": "nonlinear_structure",
+        "units": {"force": "N", "length": "m", "stress": "Pa"},
+        "model": {
+            "nodes": {"A": [-1.0, 0.0], "B": [0.0, 1.0], "C": [1.0, 0.0]},
+            "members": {"l": {"i": "A", "j": "B", "kind": "truss2d",
+                              "young_modulus": 1.0, "area": 1.0e6},
+                        "r": {"i": "C", "j": "B", "kind": "truss2d",
+                              "young_modulus": 1.0, "area": 1.0e6}},
+            "supports": {"A": {"ux": 0.0, "uy": 0.0}, "C": {"ux": 0.0, "uy": 0.0}}},
+        "loads": {"nodal": {"B": {"fy": -1000.0}}},
+        "analysis": {"control": {"type": "arc_length", "arc_length": 0.02,
+                                 "min_arc_length": 1e-4, "max_arc_length": 0.05,
+                                 "target_load_factor": 1.0e9}}},
+        {"max_steps": 150})
+    assert trace.status == "converged"
+    assert len(trace.load_factors) > 10
+    from anf.benchmarks import _turn_indices
+    lambdas = [0.0, *trace.load_factors]
+    turns = _turn_indices(lambdas)
+    assert turns, "the snap-through trace carries at least one turn"
+    for turn in turns:
+        neighbours = (lambdas[turn - 1], lambdas[turn + 1])
+        assert (lambdas[turn] > max(neighbours)
+                or lambdas[turn] < min(neighbours))
+    from anf.benchmarks import extract_path_events
+    target = 0.5 * lambdas[turns[0]]
+    candidates, warnings = extract_path_events(
+        trace, PathQuery(kind=QueryKind.CROSSING, quantity=LoadFactor(),
+                         target=target), observe=NodeDisplacement("B", "uy"))
+    assert warnings == ()
+    assert len(candidates) >= 1
+    assert all(0.0 <= c.fraction <= 1.0 for c in candidates)
+    assert candidates[0].load_factor == pytest.approx(target)
+    assert all(np.isfinite(c.displacement) for c in candidates)
+
+
+def test_four_outcomes_walkthrough_needs_no_plot():
+    from anf.benchmarks import compare_path_observation, compare_spectrum
+    complete = compare_spectrum(modal_result([9.9, 19.8, 20.2, 30.05]),
+                                spectrum_case())
+    assert complete.solve_status == "solved"
+    assert all(check.outcome == "pass" for check in complete.checks)
+    missing = compare_spectrum(modal_result([9.9, 19.8, 20.2]),
+                               spectrum_case())
+    assert missing.checks == ()
+    assert "spectrum_truncated" in "".join(missing.warnings) or \
+        "cluster_membership_incomplete" in "".join(missing.warnings)
+    ambiguous = compare_path_observation(
+        fake_trace([(0.5, 0.0, -0.5), (2.0, 0.0, -1.0), (1.0, 0.0, -2.0),
+                    (2.0, 0.0, -3.0)]), path_case(path_query=PathQuery(
+            kind=QueryKind.CROSSING, quantity=LoadFactor(), target=1.5,
+            direction=QueryDirection.INCREASING, segment="whole")))
+    assert ambiguous.checks[-1].outcome == "no_unique_match"
+    assert len(ambiguous.candidates) == 2
+    assert ambiguous.verification_status == "solved_unverified"
+    selected = compare_path_observation(
+        fake_trace([(0.5, 0.0, -0.5), (2.0, 0.0, -1.0), (1.0, 0.0, -2.0),
+                    (2.0, 0.0, -3.0)]),
+        path_case(path_query=PathQuery(
+            kind=QueryKind.CROSSING, quantity=LoadFactor(), target=1.5,
+            direction=QueryDirection.INCREASING, segment="whole", occurrence=2)))
+    assert selected.checks[0].outcome in ("pass", "fail")
+    assert selected.checks[0].observed == pytest.approx(-2.5)
