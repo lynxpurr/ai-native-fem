@@ -270,6 +270,30 @@ Schema 1.14 adds continuation control to the planar nonlinear models:
 Follower loads, bifurcation branch switching, plastic-softening tracing
 and the finite-strain combination remain separate designs.
 
+## External benchmark comparison in 0.1.0a21
+
+The benchmark layer turns published benchmark observations into a
+registered, replayable contract:
+
+- a case key (publication, revision, test id, variant) with observables
+  in units, physical locations and sign conventions, a reconstruction
+  fidelity statement and a selection rule frozen before solving;
+  diagnostic variants carry their own identity and never claim accuracy;
+- a named catalogue that rejects unsupported physics deterministically
+  (thermal, curved shells, skew and perforated geometries, plate
+  vibration) instead of approximating it;
+- repeated-frequency spectra compared through reference-side clusters
+  with count-preserving monotone assignment, and path events (crossings
+  and peaks) extracted from committed continuation steps with bracketing
+  evidence — a verdict needs a unique match under the declared rule, and
+  ambiguity declines while listing every candidate.
+
+No NAFEMS case is registered in this release: the accepted design
+requires source cards citing the original P18 (TNSB rev 3) and NNB
+(rev 1) editions before any target values and thresholds freeze, and the
+exploratory review numbers set no gates. The registry ships empty and
+the two designed slots stay marked candidate.
+
 ## Plate research
 
 The rectangular MITC4 implementation covers hard simply supported edges under
@@ -285,6 +309,10 @@ source review, mathematical specification and validation before inclusion.
 - **Advanced nonlinearity.** Follower loads for post-limit response on
   the continuation chassis (arc-length path following shipped with
   0.1.0a20); the finite-strain program per the research record.
+- **Registered benchmark cases.** FV2 and NL7 registration with frozen
+  thresholds once the original NAFEMS editions back their source cards
+  (the comparison layer shipped with 0.1.0a21); further catalogue slots
+  (NL5, NL1, R0003) follow their own design questions.
 - **Beyond small strain.** Finite-strain formulations and kinematic
   hardening, extending the corotational members and the J2 module.
 - **Refined elements.** MITC4 for clamped edges and general quadrilaterals

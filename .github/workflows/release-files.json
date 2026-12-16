@@ -6,7 +6,8 @@
     ".github/workflows/release-evidence.py",
     ".github/workflows/release-files.json",
     ".github/workflows/security.yml",
-    ".gitignore"
+    ".gitignore",
+    "reviews/nafems-verification.md"
   ],
   "package": [
     "anf/__init__.py",
@@ -17,6 +18,7 @@
     "anf/backends/__init__.py",
     "anf/backends/scipy.py",
     "anf/beam.py",
+    "anf/benchmarks.py",
     "anf/cli.py",
     "anf/constraints.py",
     "anf/coupling.py",
@@ -79,6 +81,7 @@
     "README.md",
     "SECURITY.md",
     "benchmarks/sparse_scaling.py",
+    "docs/benchmarks.md",
     "docs/buckling.md",
     "docs/cli.md",
     "docs/convergence.md",
@@ -111,6 +114,7 @@
     "docs/releases/0.1.0a18.md",
     "docs/releases/0.1.0a19.md",
     "docs/releases/0.1.0a20.md",
+    "docs/releases/0.1.0a21.md",
     "docs/releases/0.1.0a3.md",
     "docs/releases/0.1.0a4.md",
     "docs/releases/0.1.0a5.md",
@@ -174,6 +178,7 @@
     "schemas/result-v1.1.json",
     "schemas/result-v1.json",
     "schemas/transient-results-v1.5.json",
+    "tests/test_benchmarks.py",
     "tests/test_classical.py",
     "tests/test_cli_v1.py",
     "tests/test_continuation.py",
