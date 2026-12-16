@@ -81,6 +81,7 @@
     "README.md",
     "SECURITY.md",
     "benchmarks/sparse_scaling.py",
+    "docs/benchmarks.md",
     "docs/buckling.md",
     "docs/cli.md",
     "docs/convergence.md",

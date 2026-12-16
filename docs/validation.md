@@ -452,3 +452,35 @@ negatives with bit-identical duplicate runs, sparse parity, and the
 schema 1.14 validation and hashing contracts. Vertex-resolution,
 interpolation and trapezoid readings are calibration bounds (parallel
 metrics, no gates). Results stay `solved_unverified`.
+
+## External benchmark comparisons
+
+`tests/test_benchmarks.py` exercises the ANF-029 benchmark layer. The
+battery freezes the machinery anchors, all synthetic or analytic:
+
+- registration negatives: a case missing its publication, revision, test id,
+  selection rule or reconstruction cannot register; diagnostic variants carry
+  their own identity and never claim a verdict;
+- count-preserving cluster assignment on synthetic repeated-frequency
+  spectra, with spread and worst-member error per cluster, extras trimmed
+  from the top of the spectrum, truncated spectra and missing members
+  blocking, and undeclared thresholds leaving the comparison unrun;
+- path extraction on synthetic committed traces: interpolation of both
+  series at each bracketed event, direction and segment filters, exact
+  boundary samples, unresolved plateaus, occurrence selection, uniqueness
+  demands declining with every candidate listed, and unreachable events on
+  converged step-budget traces;
+- a real von Mises snap-through trace (the schema 1.14 battery's model)
+  feeding the extraction adapter, with every turn a local load-factor
+  extremum and crossings interpolating to their targets;
+- catalogue rejections for unsupported physics (curved shells, skew and
+  perforated geometries, plate vibration, thermal) and designed-but-
+  unregistered slots.
+
+No NAFEMS target values are registered yet: the accepted design (D33-7)
+requires source cards citing the original P18 (TNSB rev 3) and NNB (rev 1)
+editions before the FV2 and NL7 cases freeze their thresholds, and those
+editions are not in hand. The catalogue keeps both slots at `candidate`
+with that blocking reason. The exploratory review computations that
+motivated the design ([reviews/nafems-verification.md](../reviews/nafems-verification.md))
+register no references and set no thresholds.

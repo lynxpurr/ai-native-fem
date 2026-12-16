@@ -102,3 +102,21 @@ and its tail by the first omitted term. The two omitted strips are therefore
 bounded by the sum of the unsigned (33, 1) and (1, 33) terms, about
 `2.052e-12 m` for the thick case and `1.141e-9 m` for the thin case.
 See the [mathematical basis and citations](methods.md).
+
+## Benchmark comparisons (schema 1.2)
+
+The [benchmark layer](benchmarks.md) produces schema 1.2 reports for
+registered external benchmark cases. The mapping preserves the distinction
+this guide has drawn since schema 1.0: solve completion is read from the
+underlying `ModalResult` or `ContinuationResult`, and the verdict still
+requires an eligible reference plus a unique match under a rule declared
+before solving.
+
+| Benchmark report | Verification report equivalent |
+| --- | --- |
+| `solve_status` `solved` with `stopped_by="step_budget"` | A healthy arc-length trace that exhausted its budget; comparisons still run |
+| check outcome `no_unique_match` | No equivalent: ambiguity declines the verdict, lists every candidate and keeps the solve `solved_unverified` |
+| warning `outside_committed_path` | No equivalent: the committed path never reached the declared event |
+| diagnostic case | Permanently `solved_unverified` regardless of its numbers |
+
+Schema 1.0 and 1.1 reports and their round trips are unchanged.
