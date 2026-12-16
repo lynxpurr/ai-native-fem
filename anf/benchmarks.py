@@ -6,6 +6,8 @@ import json
 import re
 from types import MappingProxyType
 
+import numpy as np
+
 from ._linear import finite
 from .model import ModelValidationError
 from .verification import (
@@ -148,12 +150,18 @@ class BenchmarkObservable:
     unit: str
     physical_location: str
     sign_convention: str
+    node: str | None = None
+    component: str | None = None
 
     def __post_init__(self):
         for name in ("name", "unit", "physical_location", "sign_convention"):
             value = getattr(self, name)
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{name} must be a nonempty string")
+        if (self.node is None) != (self.component is None):
+            raise ValueError("node and component come together")
+        if self.component is not None and self.component not in ("ux", "uy", "rz"):
+            raise ValueError("component must be ux, uy or rz")
 
 
 _ANALYSES = ("modal", "continuation")
@@ -183,6 +191,10 @@ class BenchmarkCase:
     observables: tuple
     reference_ids: tuple
     target_rounding: tuple = ()
+    reference_values: tuple = ()
+    comparison_thresholds: tuple = ()
+    reference_spectrum: tuple = ()
+    path_query: "PathQuery | None" = None
     diagnostic: bool = False
 
     def __post_init__(self):
@@ -228,6 +240,48 @@ class BenchmarkCase:
             names.append(pair[0])
         if len(set(names)) != len(names):
             raise ValueError("rounding observables must be unique")
+        names = []
+        for pair in self.reference_values:
+            if (not isinstance(pair, tuple) or len(pair) != 2
+                    or not isinstance(pair[0], str) or not pair[0].strip()):
+                raise ValueError("each reference value needs an observable name")
+            finite(pair[1], "reference value")
+            names.append(pair[0])
+        if len(set(names)) != len(names):
+            raise ValueError("reference values must be unique per observable")
+        threshold_names = []
+        for pair in self.comparison_thresholds:
+            if (not isinstance(pair, tuple) or len(pair) != 2
+                    or not isinstance(pair[0], str) or not pair[0].strip()):
+                raise ValueError("each threshold needs an observable name")
+            bound = finite(pair[1], "threshold")
+            if bound <= 0:
+                raise ValueError("thresholds must be positive")
+            threshold_names.append(pair[0])
+        if len(set(threshold_names)) != len(threshold_names):
+            raise ValueError("thresholds must be unique per observable")
+        if self.analysis == "modal":
+            if not self.reference_spectrum:
+                raise ValueError("modal cases freeze their reference-side clusters")
+            previous = 0.0
+            for cluster in self.reference_spectrum:
+                if not isinstance(cluster, tuple) or not cluster:
+                    raise ValueError("each reference cluster is a nonempty tuple")
+                for frequency in cluster:
+                    if finite(frequency, "cluster frequency") <= 0:
+                        raise ValueError("cluster frequencies are positive")
+                if len(set(cluster)) != 1:
+                    raise ValueError("a reference cluster repeats one published value")
+                if cluster[0] <= previous:
+                    raise ValueError("reference clusters ascend across the spectrum")
+                previous = cluster[0]
+        elif self.reference_spectrum:
+            raise ValueError("only modal cases carry a reference spectrum")
+        if self.analysis == "continuation":
+            if not isinstance(self.path_query, PathQuery):
+                raise ValueError("continuation cases freeze their path query")
+        elif self.path_query is not None:
+            raise ValueError("only continuation cases carry a path query")
         if type(self.diagnostic) is not bool:
             raise ValueError("diagnostic must be a boolean")
 
@@ -312,15 +366,18 @@ class PathQuery:
     """A path event request declared before the trace is solved (D33-5).
 
     A crossing names the value, load direction, path segment and occurrence it
-    means; a peak names which turn. Selection by proximity to a hoped-for
-    answer is unavailable by construction.
+    means; a peak names which turn. ``occurrence`` selects the k-th candidate
+    on the segment, or with ``None`` demands that the rule match exactly once
+    — several matches then decline the verdict instead of guessing.
+    Selection by proximity to a hoped-for answer is unavailable by
+    construction.
     """
 
     kind: QueryKind
     quantity: object
     target: float | None = None
     direction: QueryDirection = QueryDirection.ANY
-    occurrence: int = 1
+    occurrence: int | None = None
     segment: str = "origin"
     after_turn: int | None = None
     turn: int | None = None
@@ -330,16 +387,17 @@ class PathQuery:
         object.__setattr__(self, "direction", QueryDirection(self.direction))
         if not isinstance(self.quantity, (LoadFactor, NodeDisplacement)):
             raise ValueError("quantity must be a LoadFactor or NodeDisplacement")
-        if self.segment not in ("origin", "after_turn"):
-            raise ValueError("segment must be 'origin' or 'after_turn'")
+        if self.segment not in ("origin", "after_turn", "whole"):
+            raise ValueError("segment must be 'origin', 'after_turn' or 'whole'")
         if self.segment == "after_turn":
             if type(self.after_turn) is not int or self.after_turn < 1:
                 raise ValueError("after_turn must be a positive integer when the segment "
                                  "is after_turn")
         elif self.after_turn is not None:
             raise ValueError("after_turn is only valid with the after_turn segment")
-        if type(self.occurrence) is not int or self.occurrence < 1:
-            raise ValueError("occurrence must be a positive integer")
+        if self.occurrence is not None and (type(self.occurrence) is not int
+                                            or self.occurrence < 1):
+            raise ValueError("occurrence must be a positive integer or None")
         if self.kind is QueryKind.CROSSING:
             if self.turn is not None:
                 raise ValueError("a crossing does not name a turn")
@@ -363,6 +421,7 @@ class PathCandidate:
     value: float
     load_factor: float
     direction: QueryDirection
+    displacement: float | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "direction", QueryDirection(self.direction))
@@ -509,6 +568,8 @@ class BenchmarkReport:
         if not isinstance(self.rule_version, str) or not _RULE_VERSION.fullmatch(
                 self.rule_version):
             raise ValueError("rule_version must look like 'cluster-v1' or 'path-v1'")
+        if self.query is None and self.case.path_query is not None:
+            object.__setattr__(self, "query", self.case.path_query)
         if self.case.analysis == "continuation":
             if not isinstance(self.query, PathQuery):
                 raise ValueError("continuation cases require their declared path query")
@@ -602,3 +663,360 @@ class BenchmarkReport:
         if status != report.verification_status:
             raise ValueError("report status contradicts its checks")
         return report
+
+
+_MODAL_FIELDS = ("frequencies_hz", "truncated", "rigid_mode_count", "input_hash",
+                 "versions", "diagnostics")
+_CONTINUATION_FIELDS = ("model", "load_factors", "steps", "status", "stopped_by",
+                        "input_hash", "versions", "warnings")
+_COMPONENTS = ("ux", "uy", "rz")
+
+
+def _require_fields(result, names, kind):
+    for name in names:
+        if not hasattr(result, name):
+            raise TypeError(f"result must be a {kind}")
+    return result
+
+
+def _node_component_free_index(model, node, component):
+    """Map a declared node component to its position in the free displacement set."""
+    inner = model.model
+    mesh = inner.mesh
+    index = next((position for position, key in enumerate(mesh.node_order)
+                  if key[0] == "input" and key[1] == node), None)
+    if index is None:
+        raise ValueError(f"node {node!r} is not a declared node of the model")
+    dofs = mesh.node_dofs[index]
+    if component not in _COMPONENTS[:len(dofs)]:
+        raise ValueError(f"node {node!r} has no {component} degree of freedom")
+    free = inner.free_index[dofs[_COMPONENTS.index(component)]]
+    if free < 0:
+        raise ValueError(f"{node}.{component} is restrained and cannot be observed")
+    return int(free)
+
+
+def _path_series(result, quantity):
+    """Committed path with the undeformed origin as step zero."""
+    lambdas = [0.0]
+    values = [0.0]
+    if isinstance(quantity, NodeDisplacement):
+        index = _node_component_free_index(result.model, quantity.node,
+                                           quantity.component)
+        values.extend(float(step.displacement[index]) for step in result.steps)
+    else:
+        values.extend(float(step.load_factor) for step in result.steps)
+    lambdas.extend(float(load) for load in result.load_factors)
+    if len(lambdas) != len(values):
+        raise ValueError("the trace carries inconsistent step and load records")
+    return lambdas, values
+
+
+def _observed_series(result, observe):
+    """Companion displacement series for an observed node component."""
+    index = _node_component_free_index(result.model, observe.node, observe.component)
+    return [0.0] + [float(step.displacement[index]) for step in result.steps]
+
+
+def _interpolate(series, pair, fraction):
+    return series[pair] + fraction * (series[pair + 1] - series[pair])
+
+
+def _turn_indices(lambdas):
+    """Positions of load-factor extrema; a turn happens at the extremum point."""
+    turns = []
+    for index in range(1, len(lambdas) - 1):
+        left = lambdas[index] - lambdas[index - 1]
+        right = lambdas[index + 1] - lambdas[index]
+        if left == 0.0 or right == 0.0:
+            continue
+        if (left > 0.0) != (right > 0.0):
+            turns.append(index)
+    return turns
+
+
+def _segment_pair_range(lambdas, query):
+    """Half-open pair range [lo, hi] of the declared segment."""
+    turns = _turn_indices(lambdas)
+    last = len(lambdas) - 2
+    if query.segment == "whole":
+        return 0, last, turns
+    if query.segment == "origin":
+        return 0, (turns[0] - 1 if turns else last), turns
+    start = turns[query.after_turn - 1] if query.after_turn <= len(turns) else None
+    if start is None:
+        return None
+    end = turns[query.after_turn] - 1 if query.after_turn < len(turns) else last
+    return start, end, turns
+
+
+def _direction_of(lambdas, pair):
+    step = lambdas[pair + 1] - lambdas[pair]
+    if step == 0.0:
+        scan = pair + 1
+        while scan < len(lambdas) - 1 and lambdas[scan + 1] - lambdas[scan] == 0.0:
+            scan += 1
+        step = lambdas[scan + 1] - lambdas[scan] if scan < len(lambdas) - 1 else 0.0
+    if step > 0.0:
+        return QueryDirection.INCREASING
+    if step < 0.0:
+        return QueryDirection.DECREASING
+    return QueryDirection.ANY
+
+
+def _qualifies(requested, actual):
+    return requested is QueryDirection.ANY or requested is actual
+
+
+def _crossing_candidates(lambdas, values, query, lo, hi, observed=None):
+    candidates = []
+    warnings = []
+    pair = lo
+    while pair <= hi:
+        low, high = values[pair], values[pair + 1]
+        target = query.target
+        companion = None
+        if low == target and high == target:
+            run = pair
+            while run + 1 <= hi and values[run + 1] == target:
+                run += 1
+            warnings.append(f"unresolved_plateau_between_steps_{pair}_and_{run}")
+            if observed is not None:
+                companion = observed[run]
+            candidates.append(PathCandidate(
+                pair, run + 1, 0.0, target, lambdas[run],
+                _direction_of(lambdas, run), companion))
+            pair = run + 1
+            continue
+        fraction = None
+        if low == target:
+            fraction = 0.0
+        elif high != target and (low - target) * (high - target) < 0.0:
+            fraction = (target - low) / (high - low)
+        if fraction is not None:
+            direction = _direction_of(lambdas, pair)
+            if _qualifies(query.direction, direction):
+                if observed is not None:
+                    companion = _interpolate(observed, pair, fraction)
+                candidates.append(PathCandidate(
+                    pair, pair + 1, fraction, target,
+                    _interpolate(lambdas, pair, fraction), direction, companion))
+        pair += 1
+    return candidates, warnings
+
+
+def _peak_candidate(lambdas, values, turn_position, observed=None):
+    left = lambdas[turn_position] - lambdas[turn_position - 1]
+    right = lambdas[turn_position + 1] - lambdas[turn_position]
+    span = left + right
+    fraction = left / span if span != 0.0 else 0.0
+    if not 0.0 <= fraction <= 1.0:
+        fraction = min(max(fraction, 0.0), 1.0)
+    companion = None if observed is None else observed[turn_position]
+    return PathCandidate(
+        turn_position - 1, turn_position + 1, fraction,
+        values[turn_position], lambdas[turn_position],
+        QueryDirection.INCREASING if left > 0.0 else QueryDirection.DECREASING,
+        companion)
+
+
+def extract_path_events(result, query, observe=None):
+    """Extract the events a declared query finds on the committed trace.
+
+    Returns ``(candidates, warnings)``. Every candidate carries its bracketing
+    committed steps, its interpolation fraction and the interpolated load
+    factor; ``observe`` optionally names a node component whose interpolated
+    displacement rides along (the NL7 shape: pin the load factor, read the
+    displacement). An empty candidate list with an ``outside_committed_path``
+    warning means the committed path never reached the declared event (a
+    healthy step-budget stop can do exactly that).
+    """
+    _require_fields(result, _CONTINUATION_FIELDS, "ContinuationResult")
+    if not isinstance(query, PathQuery):
+        raise TypeError("query must be a PathQuery")
+    if observe is not None and not isinstance(observe, NodeDisplacement):
+        raise TypeError("observe must be a NodeDisplacement")
+    lambdas, values = _path_series(result, query.quantity)
+    observed = None if observe is None else _observed_series(result, observe)
+    if query.kind is QueryKind.PEAK:
+        turns = _turn_indices(lambdas)
+        if query.turn > len(turns):
+            return (), ("outside_committed_path",)
+        return (_peak_candidate(lambdas, values, turns[query.turn - 1], observed),), ()
+    segment = _segment_pair_range(lambdas, query)
+    if segment is None:
+        return (), ("outside_committed_path",)
+    lo, hi, _ = segment
+    candidates, scan = _crossing_candidates(lambdas, values, query, lo, hi, observed)
+    return tuple(candidates), tuple(scan)
+
+
+def _comparison_evidence(case, observable):
+    covered = sorted(
+        record for record in case.reference_ids
+        if record in REFERENCE_REGISTRY
+        and observable in dict(REFERENCE_REGISTRY[record].observable_units))
+    return covered[0] if covered else f"{case.case_id}.rule"
+
+
+def _observable(case, name):
+    for item in case.observables:
+        if item.name == name:
+            return item
+    raise ValueError(f"the case does not declare an observable {name!r}")
+
+
+def _relative_error(observed, reference):
+    if reference == 0.0:
+        return abs(observed)
+    return abs(observed - reference) / abs(reference)
+
+
+def compare_spectrum(result, case):
+    """Compare a solved spectrum against the case's frozen reference clusters.
+
+    Clusters come from the reference side and assignment is count preserving
+    and monotone: the k-th cluster consumes exactly its multiplicity of
+    computed frequencies, in ascending order. A truncated spectrum or a
+    missing cluster member blocks the comparison outright.
+    """
+    _require_fields(result, _MODAL_FIELDS, "ModalResult")
+    if not isinstance(case, BenchmarkCase) or case.analysis != "modal":
+        raise ValueError("compare_spectrum needs a modal benchmark case")
+    unit = _observable(case, "frequency").unit
+    computed = sorted(float(value) for value in np.asarray(result.frequencies_hz))
+    total = sum(len(cluster) for cluster in case.reference_spectrum)
+    assigned = computed[:total]
+    threshold = dict(case.comparison_thresholds).get("frequency")
+    warnings = []
+    if result.truncated:
+        warnings.append("spectrum_truncated")
+    checks = []
+    blocked = result.truncated or len(assigned) < total
+    if blocked:
+        reason = "spectrum_truncated" if result.truncated else "cluster_membership_incomplete"
+        warnings.append(f"{reason}: {len(assigned)} assigned frequencies for "
+                        f"{total} reference members")
+    position = 0
+    for number, cluster in enumerate(case.reference_spectrum, start=1):
+        target = cluster[0]
+        members = assigned[position:position + len(cluster)]
+        position += len(cluster)
+        if blocked or threshold is None or len(members) < len(cluster):
+            continue
+        error = max(_relative_error(value, target) for value in members)
+        spread = (max(members) - min(members)) / target
+        warnings.append(f"cluster{number}: multiplicity={len(cluster)} "
+                        f"spread={spread:.6g} error={error:.6g}")
+        observed = max(members, key=lambda value: (abs(value - target), value))
+        checks.append(BenchmarkCheck(
+            id=f"{case.case_id}.cluster{number}", observable="frequency",
+            observed=observed, reference=target, unit=unit,
+            metric="cluster_max_relative", threshold=threshold,
+            outcome="pass" if error <= threshold else "fail", error=error,
+            evidence_id=_comparison_evidence(case, "frequency")))
+    if threshold is None and not blocked:
+        warnings.append("comparison_threshold_not_declared")
+    if len(computed) > total:
+        warnings.append(f"{len(computed) - total} computed frequencies lie beyond the "
+                        f"reference spectrum and are recorded without penalty")
+    warnings.append("mode_shapes_unchecked: no reference basis is available")
+    return BenchmarkReport(
+        case=case, rule_version="cluster-v1", solve_status="solved",
+        input_hash=result.input_hash, versions=dict(result.versions),
+        solve_warnings=tuple(result.diagnostics), checks=tuple(checks),
+        candidates=(), warnings=tuple(warnings))
+
+
+def compare_path_observation(result, case):
+    """Evaluate a continuation trace against the case's declared path query.
+
+    The verdict needs a unique match under the pre-declared rule: an
+    occurrence beyond the candidates, a path that never reaches the event or
+    an unmatched demand for uniqueness leave the solve ``solved_unverified``
+    with the reason and every candidate on the report. The primary observable
+    is read from the event: the queried quantity itself, its observed node
+    component when the query rides the load factor, or the load factor.
+    """
+    _require_fields(result, _CONTINUATION_FIELDS, "ContinuationResult")
+    if not isinstance(case, BenchmarkCase) or case.analysis != "continuation":
+        raise ValueError("compare_path_observation needs a continuation case")
+    query = case.path_query
+    solved = result.status == "converged"
+    warnings = list(result.warnings)
+    primary = case.observables[0]
+    observe = None
+    if primary.node is not None and isinstance(query.quantity, LoadFactor):
+        observe = NodeDisplacement(primary.node, primary.component)
+    candidates, event_warnings = ((), ()) if not solved else extract_path_events(
+        result, query, observe=observe)
+    warnings.extend(event_warnings)
+    checks = []
+    if solved:
+        selected = ()
+        if query.kind is QueryKind.CROSSING:
+            if len(candidates) < (query.occurrence or 1):
+                if candidates:
+                    warnings.append(f"occurrence_{query.occurrence} exceeds the "
+                                    f"{len(candidates)} matching candidate(s)")
+                warnings.append("outside_committed_path")
+            elif query.occurrence is None and len(candidates) > 1:
+                warnings.append(f"no_unique_match: {len(candidates)} candidates "
+                                f"match the declared rule")
+            else:
+                index = 0 if query.occurrence is None else query.occurrence - 1
+                selected = (candidates[index],)
+        else:
+            selected = candidates[:1]
+            if not selected:
+                warnings.append("outside_committed_path")
+        thresholds = dict(case.comparison_thresholds)
+        references = dict(case.reference_values)
+        wanted = [primary.name]
+        if query.kind is QueryKind.PEAK:
+            wanted.append("load_factor")
+            warnings.append("peak_bracketed_by_steps: the sampled extremum carries "
+                            "the step-sensitivity budget")
+
+        def observed_value(name):
+            if name == "load_factor":
+                return selected[0].load_factor
+            if observe is not None and name == primary.name:
+                return selected[0].displacement
+            if isinstance(query.quantity, NodeDisplacement) and name == primary.name:
+                return selected[0].value
+            raise ValueError(f"observable {name!r} cannot be read from the declared "
+                             f"path query")
+
+        for name in wanted:
+            observable = _observable(case, name)
+            threshold = thresholds.get(name)
+            reference = references.get(name)
+            if not selected or threshold is None or reference is None:
+                if threshold is None or reference is None:
+                    warnings.append(f"{name}_comparison_not_declared")
+                continue
+            error = _relative_error(observed_value(name), reference)
+            checks.append(BenchmarkCheck(
+                id=f"{case.case_id}.{name}", observable=name,
+                observed=observed_value(name), reference=reference,
+                unit=observable.unit, metric="relative", threshold=threshold,
+                outcome="pass" if error <= threshold else "fail", error=error,
+                evidence_id=_comparison_evidence(case, name)))
+        if query.kind is QueryKind.CROSSING and query.occurrence is None \
+                and len(candidates) > 1 and references.get(primary.name) is not None:
+            checks.append(BenchmarkCheck(
+                id=f"{case.case_id}.{primary.name}", observable=primary.name,
+                observed=None, reference=references[primary.name],
+                unit=primary.unit, metric="relative",
+                threshold=thresholds.get(primary.name, 0.0),
+                outcome="no_unique_match",
+                evidence_id=_comparison_evidence(case, primary.name)))
+    return BenchmarkReport(
+        case=case, rule_version="path-v1",
+        solve_status="solved" if solved else "numerical_failure",
+        input_hash=result.input_hash if solved else None,
+        versions=dict(result.versions) if solved else {},
+        solve_warnings=tuple(result.warnings), checks=tuple(checks),
+        candidates=tuple(candidates) if solved else (),
+        stopped_by=result.stopped_by, query=query, warnings=tuple(warnings))
