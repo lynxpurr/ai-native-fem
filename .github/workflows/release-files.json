@@ -6,7 +6,8 @@
     ".github/workflows/release-evidence.py",
     ".github/workflows/release-files.json",
     ".github/workflows/security.yml",
-    ".gitignore"
+    ".gitignore",
+    "reviews/nafems-verification.md"
   ],
   "package": [
     "anf/__init__.py",
