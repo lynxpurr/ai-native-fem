@@ -307,3 +307,41 @@ event here — the attempt halves and retries — and the sparse tangent
 path skips the SPD structural gate because continuation tangents are
 legitimately indefinite. The finite-strain research boundary is recorded
 in [Nonlinear formulation research](research/nonlinear-formulation.md).
+
+## The FV2 double cross frequencies
+
+The pin-ended double cross of NAFEMS FV2 — eight 5 m arms at exact 45-degree
+diameters on one shared centre node, RECT 0.125 m square section
+(E = 200 GPa, nu = 0.3, rho = 8000 kg/m3), outer ends pinned with free
+rotations — has a theory column that decomposes exactly into Euler–Bernoulli
+arm roots, so the registered reference is derived here rather than
+transcribed. For one arm, bending vibration gives
+
+`f = (beta L)^2 sqrt(E I / (rho A)) / (2 pi L^2)`
+
+with `A = 0.015625 m2`, `I = 0.125^4/12 m4` and `L = 5 m`, so the scale is
+`sqrt(EI/(rho A))/(2 pi L^2) = 1.148593 Hz`. The centre node carries one
+shared rotation, which sorts the arm-pattern space into two families:
+
+- The fully in-phase pattern rotates the centre. Each arm then behaves as a
+  pin-ended beam, whose roots `(beta L)^2` are `pi^2` and `(2 pi)^2`. The sine
+  arm shapes carry zero end curvature, so they demand no clamping moment, and
+  the common end rotation equals the shared node rotation exactly — the
+  in-phase combination is unique, so each root contributes one mode.
+- Every orthogonal combination holds the centre stationary, so each arm is
+  clamped at the centre and pinned at its outer end, with roots
+  `(beta L)^2` in `{3.926602313^2, 7.068582746^2}` — the solutions of
+  `tan(beta L) = tanh(beta L)`. The clamping moments of the eight arms act
+  about the same axis and cancel exactly in the seven-dimensional zero-sum
+  subspace of the eight-arm pattern space, so each root contributes seven
+  modes. (Centre translations meet the axial stiffness of the collinear
+  arms and lie well above this band.)
+
+Multiplying through gives the derived spectrum `11.336246`,
+`17.709380` (sevenfold), `45.344984` and `57.389734` (sevenfold) Hz, which
+reproduces the P18 theory column as republished by the Abaqus benchmark
+guide, the DIANA 10.2 verification manual (table 3.35), FERS and OpenSees
+Digital to better than `3e-5` relative. The committee finite-element target
+columns (which carry their own reference discretization) are not registered;
+see the [benchmark guide](benchmarks.md) and the
+[validation record](validation.md).

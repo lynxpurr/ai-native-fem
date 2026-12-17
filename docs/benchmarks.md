@@ -7,9 +7,9 @@ the [verification contract](verification.md) without touching the schema 1.0
 and 1.1 reports.
 
 ```python
-from anf.benchmarks import BENCHMARK_REGISTRY, compare_path_observation
+from anf.benchmarks import BENCHMARK_REGISTRY, BenchmarkReport, compare_path_observation
 
-case = BENCHMARK_REGISTRY["nafems.nnb-r1.nl7.v1"]   # when registered
+case = BENCHMARK_REGISTRY["nafems.nnb-r1.nl7.turn1-d.v1"]
 report = compare_path_observation(result, case)
 print(report.verification_status, report.candidates)
 assert BenchmarkReport.from_json(report.to_json()) == report
@@ -39,6 +39,24 @@ deterministically:
 The four thermal slots, curved shells, skew plates, perforated solids and
 plate vibration are rejected rather than approximated. A simplified
 substitute for an unsupported slot needs its own case identity.
+
+## Registered cases
+
+The registry carries the first three cases, registered against references
+derived or corroborated from public republications (no proprietary original
+in hand; see the [validation record](validation.md) for the source basis):
+
+| Case | Comparison |
+| --- | --- |
+| `nafems.p18-tnsb-r3.fv2.v1` | The FV2 pin-ended double cross modal spectrum, sixteen frequencies in four theory clusters (multiplicity 1/7/1/7) against the closed form [derived in methods.md](methods.md#the-fv2-double-cross-frequencies), threshold 1% |
+| `nafems.nnb-r1.nl7.turn1-d.v1` | The Lee frame (NL7) loaded-node deflection where the descending branch past the first turn crosses load factor 18.552 (reference `uy = -0.4884 m` from `d = 0.407`, threshold 1.2%) |
+| `nafems.nnb-r1.nl7.rise2-d.v1` | The same trace where the final ascending branch crosses load factor 31.887 (reference `uy = -0.9408 m` from `d = 0.784`, threshold 0.75%) |
+
+The NL7 cases read the published linear measure `d = -uy/L` registered as
+raw `uy = -d*L`, each with its declared rounding budget. The frozen
+reconstructions (segment counts, arc-length schedule, elements per arm)
+live in the case records and are exercised in the validation record's
+battery.
 
 ## Path queries
 

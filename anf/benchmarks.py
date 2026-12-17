@@ -66,7 +66,7 @@ class CatalogueEntry:
 
 
 _P18 = "NAFEMS P18 'The Standard NAFEMS Benchmarks' (TNSB)"
-_NNB = "NAFEMS NNB 'NAFEMS Numerical Benchmarks'"
+_NNB = "NAFEMS NNB Rev. 1 'NAFEMS Non-Linear Benchmarks' (October 1989)"
 # Named entries only. P18 lists 11 linear-elastic, 4 thermal and 12
 # free-vibration slots (27 total, reviews/nafems-verification.md); the four
 # thermal slots stay under one collective entry until the original edition is
@@ -74,8 +74,10 @@ _NNB = "NAFEMS NNB 'NAFEMS Numerical Benchmarks'"
 _CATALOGUE_ENTRIES = (
     CatalogueEntry("nafems.p18-tnsb-r3.fv2", _P18, "3", "FV2",
                    "planar frame free vibration with repeated frequencies",
-                   CaseStatus.CANDIDATE,
-                   "design approved (ANF-029 D33); registration pending frozen thresholds"),
+                   CaseStatus.SUPPORTED,
+                   "registered as nafems.p18-tnsb-r3.fv2.v1 against the analytic "
+                   "theory column (D35-2); the committee FE target columns stay "
+                   "unregistered (single open source)"),
     CatalogueEntry("nafems.p18-tnsb-r3.fv12", _P18, "3", "FV12",
                    "plate vibration", CaseStatus.UNSUPPORTED,
                    "plate vibration is outside the released modal domain (planar "
@@ -98,8 +100,10 @@ _CATALOGUE_ENTRIES = (
                    "the four thermal slots have no thermal solver in ANF"),
     CatalogueEntry("nafems.nnb-r1.nl7", _NNB, "1", "NL7",
                    "geometrically nonlinear planar frame (Lee frame)",
-                   CaseStatus.CANDIDATE,
-                   "design approved (ANF-029 D33); registration pending frozen thresholds"),
+                   CaseStatus.SUPPORTED,
+                   "registered as nafems.nnb-r1.nl7.turn1-d.v1 and "
+                   "nafems.nnb-r1.nl7.rise2-d.v1 against the republished "
+                   "reference points (D35-3)"),
     CatalogueEntry("nafems.nnb-r1.nl5", _NNB, "1", "NL5",
                    "geometrically nonlinear rotation case", CaseStatus.CANDIDATE,
                    "the half-turn check reuses tests/test_nonlinear_beam.py; the "
@@ -286,11 +290,6 @@ class BenchmarkCase:
             raise ValueError("diagnostic must be a boolean")
 
 
-# Registered cases are added here by code review only; runtime metadata never
-# gains eligibility (the ANF-001 V3 discipline). The physical entries arrive
-# together with their frozen thresholds in the comparison PR.
-_CASES = ()
-BENCHMARK_REGISTRY = MappingProxyType({case.case_id: case for case in _CASES})
 
 
 def validate_case_references(case, references=REFERENCE_REGISTRY):
@@ -330,8 +329,12 @@ def _references_eligible(case, references=REFERENCE_REGISTRY):
     return True
 
 
-def validate_catalogue_consistency(cases=BENCHMARK_REGISTRY, catalogue=CATALOGUE):
+
+
+def validate_catalogue_consistency(cases=None, catalogue=CATALOGUE):
     """Every registered case must sit on a catalogue slot marked supported."""
+    if cases is None:
+        cases = BENCHMARK_REGISTRY
     for case in cases.values():
         entry = catalogue[case.catalogue_id]
         if entry.status is not CaseStatus.SUPPORTED:
@@ -436,6 +439,86 @@ class PathCandidate:
         finite(self.load_factor, "load_factor")
 
 
+_FV2_THEORY_VALUES = (11.336246, 17.709380, 45.344984, 57.389734)
+_NL7_LOAD = 996.388888888889  # EI/L^2 with EI = 71.74e9 * 0.03*0.02^3/12, L = 1.2
+
+# Registered cases are added here by code review only; runtime metadata never
+# gains eligibility (the ANF-001 V3 discipline). Values freeze the design-probe
+# measurements of 2026-12-17 (D35); see docs/validation.md for the budget notes.
+_FV2_CASE = BenchmarkCase(
+    case_id="nafems.p18-tnsb-r3.fv2.v1",
+    catalogue_id="nafems.p18-tnsb-r3.fv2", analysis="modal",
+    publication="NAFEMS P18 'The Standard NAFEMS Benchmarks' (TNSB), Rev. 3, "
+                "October 1990", revision="3", test_id="FV2",
+    variant="straight-arm double cross, sixteen frame2d segments per arm",
+    source_location="theory column as republished by the Abaqus benchmark guide "
+                    "(FV2), DIANA 10.2 verification manual table 3.35, FERS and "
+                    "OpenSees Digital; closed form in docs/methods.md",
+    reconstruction="schema 1.4: centre (5,5) with eight 5 m arms at exact "
+                   "45-degree diameters (outer ends (0,5), (1.4645,1.4645), (5,0), "
+                   "(8.533,1.4645), (10,5), (8.533,8.533), (5,10), (1.4645,8.533)), "
+                   "one shared centre node with rotation, RECT 0.125 m square "
+                   "(E=200 GPa, nu=0.3, rho=8000), outer ends pinned with free "
+                   "rotations, 16 elements per arm (129 nodes, 387 DOF), 16 modes",
+    selection_rule="count-preserving monotone assignment over the frozen theory "
+                   "clusters (1, 7, 1, 7); no shape check (no reference basis)",
+    observables=(BenchmarkObservable("frequency", "Hz", "modes 1-16", "ascending"),),
+    reference_ids=("nafems.p18-tnsb-r3.fv2.theory.v1",),
+    comparison_thresholds=(("frequency", 0.01),),
+    reference_spectrum=((round(_FV2_THEORY_VALUES[0], 6),),
+                       (round(_FV2_THEORY_VALUES[1], 6),) * 7,
+                       (round(_FV2_THEORY_VALUES[2], 6),),
+                       (round(_FV2_THEORY_VALUES[3], 6),) * 7),
+)
+def _nl7_case(case_id, variant, query, reference, threshold, rounding):
+    return BenchmarkCase(
+        case_id=case_id, catalogue_id="nafems.nnb-r1.nl7",
+        analysis="continuation",
+        publication="NAFEMS NNB Rev. 1 'NAFEMS Non-Linear Benchmarks', "
+                    "October 1989", revision="1", test_id="NL7",
+        variant=variant,
+        source_location="reference points as republished by the Abaqus benchmark "
+                        "guide 4.6.7; deck nnl7x22x.inp corroborates P_ref=EI/L^2 "
+                        "and the 31.887 RIKS stop; original problem Lee, Manuel "
+                        "and Rossow, ASCE JEM 94(EM2), 1968",
+        reconstruction="schema 1.14: nodes along (0,0)-(0,1.2), (0,1.2)-(0.24,1.2), "
+                       "(0.24,1.2)-(1.2,1.2) split 8/2/6 (17 nodes, 16 frame2d "
+                       "segments, RECT 0.03x0.02, E=71.74 GPa), ends pinned, "
+                       "fy=-996.388889 N at the 0.24 m node; arc_length 0.4 with "
+                       "min 0.00625, max 0.4, target_load_factor 32.0, "
+                       "max_steps 2500 (213 committed steps in the design probe)",
+        selection_rule="crossing of the declared load factor on the declared "
+                       "branch, pinned before the trace (D33-5); uy read at the "
+                       "loaded node and compared as -d*L",
+        observables=(BenchmarkObservable(
+            "uy_load_node", "m", "loaded node uy", "upward positive",
+            node="s2", component="uy"),),
+        reference_ids=("nafems.nnb-r1.nl7.uy.v1",),
+        reference_values=(("uy_load_node", reference),),
+        comparison_thresholds=(("uy_load_node", threshold),),
+        target_rounding=(("uy_load_node", rounding),),
+        path_query=query,
+    )
+
+
+_NL7_TURN1 = _nl7_case(
+    "nafems.nnb-r1.nl7.turn1-d.v1",
+    "descending branch past the first turn (lambda = 18.552, d = 0.407)",
+    PathQuery(kind=QueryKind.CROSSING, quantity=LoadFactor(), target=18.552,
+              direction=QueryDirection.DECREASING, segment="after_turn",
+              after_turn=1, occurrence=None),
+    -0.4884, 0.012, 0.0013)
+_NL7_RISE2 = _nl7_case(
+    "nafems.nnb-r1.nl7.rise2-d.v1",
+    "final ascending branch (lambda = 31.887, d = 0.784)",
+    PathQuery(kind=QueryKind.CROSSING, quantity=LoadFactor(), target=31.887,
+              direction=QueryDirection.INCREASING, segment="after_turn",
+              after_turn=2, occurrence=None),
+    -0.9408, 0.0075, 0.0007)
+_CASES = (_FV2_CASE, _NL7_TURN1, _NL7_RISE2)
+BENCHMARK_REGISTRY = MappingProxyType({case.case_id: case for case in _CASES})
+
+
 _CHECK_OUTCOMES = ("pass", "fail", "not_applicable", "not_run", "no_unique_match")
 _PERFORMED = ("pass", "fail")
 
@@ -494,6 +577,8 @@ class BenchmarkCheck:
             raise ValueError("error_scale must be positive")
         if self.reference_error_bound is not None and self.reference_error_bound < 0:
             raise ValueError("reference_error_bound must be nonnegative")
+
+
 
 
 def _quantity_to_json(quantity):
@@ -679,10 +764,14 @@ def _require_fields(result, names, kind):
     return result
 
 
-def _node_component_free_index(model, node, component):
-    """Map a declared node component to its position in the free displacement set."""
-    inner = model.model
-    mesh = inner.mesh
+def _node_component_dof(model, node, component):
+    """Map a declared node component to its global DOF index.
+
+    ``ContinuationStep.displacement`` is the full global vector (sized by
+    ``mesh.dof_count``), so observations index it globally; a restrained
+    component cannot be observed.
+    """
+    mesh = model.model.mesh
     index = next((position for position, key in enumerate(mesh.node_order)
                   if key[0] == "input" and key[1] == node), None)
     if index is None:
@@ -690,10 +779,10 @@ def _node_component_free_index(model, node, component):
     dofs = mesh.node_dofs[index]
     if component not in _COMPONENTS[:len(dofs)]:
         raise ValueError(f"node {node!r} has no {component} degree of freedom")
-    free = inner.free_index[dofs[_COMPONENTS.index(component)]]
-    if free < 0:
+    dof = dofs[_COMPONENTS.index(component)]
+    if model.model.free_index[dof] < 0:
         raise ValueError(f"{node}.{component} is restrained and cannot be observed")
-    return int(free)
+    return int(dof)
 
 
 def _path_series(result, quantity):
@@ -701,8 +790,7 @@ def _path_series(result, quantity):
     lambdas = [0.0]
     values = [0.0]
     if isinstance(quantity, NodeDisplacement):
-        index = _node_component_free_index(result.model, quantity.node,
-                                           quantity.component)
+        index = _node_component_dof(result.model, quantity.node, quantity.component)
         values.extend(float(step.displacement[index]) for step in result.steps)
     else:
         values.extend(float(step.load_factor) for step in result.steps)
@@ -714,7 +802,7 @@ def _path_series(result, quantity):
 
 def _observed_series(result, observe):
     """Companion displacement series for an observed node component."""
-    index = _node_component_free_index(result.model, observe.node, observe.component)
+    index = _node_component_dof(result.model, observe.node, observe.component)
     return [0.0] + [float(step.displacement[index]) for step in result.steps]
 
 
