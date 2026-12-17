@@ -93,6 +93,42 @@ _SNAPSHOT = ReferenceRecord(
     _THIN.scope,
     (("center_deflection", "m"),), 1e-8, "Tolerance covers the published FE value's rounding.",
 )
+_FV2_THEORY = ReferenceRecord(
+    "nafems.p18-tnsb-r3.fv2.theory.v1", ReferenceKind.ANALYTIC,
+    "Euler-Bernoulli closed form derived in docs/methods.md (FV2 double cross); "
+    "corroborated by the P18 theory column as republished by the Abaqus benchmark "
+    "guide, the DIANA 10.2 verification manual (table 3.35), FERS and OpenSees "
+    "Digital (NAFEMS P18 'The Standard NAFEMS Benchmarks', TNSB rev 3, Oct 1990)",
+    "docs/methods.md#the-fv2-double-cross-frequencies; pin-ended and fixed-pinned "
+    "beam roots (beta L)^2 in {pi^2, 3.9266^2, (2 pi)^2, 7.0686^2}",
+    "Pin-ended double cross: eight 5 m arms at exact 45-degree diameters on a "
+    "shared centre, RECT 0.125 m square, E=200 GPa, nu=0.3, rho=8000 kg/m3, "
+    "outer ends pinned with free rotations",
+    (("frequency", "Hz"),), 0.01,
+    "Exact beam theory; the reference side carries no discretization. The two "
+    "centre-combination members of each sevenfold cluster sit about 0.52 percent "
+    "(cluster 4) and 0.14 percent (cluster 2) from the per-arm root at "
+    "convergence; the frozen threshold covers this offset plus the frame "
+    "discretization measured in the design probe.",
+)
+_NL7_POINTS = ReferenceRecord(
+    "nafems.nnb-r1.nl7.uy.v1", ReferenceKind.EXTERNAL_COMPARISON,
+    "NAFEMS NNB Rev. 1 'NAFEMS Non-Linear Benchmarks' (October 1989), Test NL7 "
+    "reference points, as republished by the Abaqus benchmark guide 4.6.7; the "
+    "published deck corroborates P_ref = EI/L^2 and the 31.887 RIKS stop; the "
+    "original problem is Lee, Manuel and Rossow, ASCE J. Eng. Mech. Div. "
+    "94(EM2), 1968, 521-547",
+    "Abaqus Benchmarks Guide 4.6.7 'NL7: Lee's frame buckling problem', "
+    "deformation table (lambda=18.552 -> d=0.407; lambda=31.887 -> d=0.784, "
+    "d = -uy(0.2L)/L); registered as uy = -d*L at the loaded node",
+    "Lee frame, L=1.2 m, pinned ends, downward load at 0.2L on the cap, "
+    "RECT 0.03x0.02 m, E=71.74 GPa",
+    (("uy_load_node", "m"),), 0.012,
+    "Published table values carry three significant digits (d rounding about "
+    "0.12 percent); the comparison also carries the branch-selection convention "
+    "(descending branch just past the first turn for lambda=18.552) and the "
+    "solver's own step sensitivity, both measured in the design probe.",
+)
 _STRUCTURE_REFERENCE = ReferenceRecord(
     "structure.cantilever-tip.v1", ReferenceKind.ANALYTIC,
     "R. Radovitzky, MIT 16.21, Principle of Virtual Forces (2005-03-18)",
@@ -105,7 +141,10 @@ _STRUCTURE_REFERENCE = ReferenceRecord(
 _CLASSICAL_REFERENCES = MappingProxyType({
     record.id: record for record in (_BEAM, _PLATE, _THIN, _SNAPSHOT)
 })
-REFERENCE_REGISTRY = MappingProxyType({**_CLASSICAL_REFERENCES, _STRUCTURE_REFERENCE.id: _STRUCTURE_REFERENCE})
+REFERENCE_REGISTRY = MappingProxyType({**_CLASSICAL_REFERENCES,
+                                       _STRUCTURE_REFERENCE.id: _STRUCTURE_REFERENCE,
+                                       _FV2_THEORY.id: _FV2_THEORY,
+                                       _NL7_POINTS.id: _NL7_POINTS})
 _RESIDUAL_ID = "free_dof_relative_residual"
 _RESIDUAL_EVIDENCE = "static.relative-residual.v1"
 _STRUCTURE_RESIDUAL = "planar_structure.relative-residual.v1"

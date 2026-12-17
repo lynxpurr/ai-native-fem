@@ -310,8 +310,10 @@ def test_unsupported_physics_is_rejected_deterministically():
             require_supported(catalogue_id)
         assert rejection.value.code == "unsupported_benchmark"
         assert rejection.value.path == "/benchmarks/catalogue"
+    for catalogue_id in ("nafems.p18-tnsb-r3.fv2", "nafems.nnb-r1.nl7"):
+        assert require_supported(catalogue_id).status.value == "supported"
     with pytest.raises(ModelValidationError) as rejection:
-        require_supported("nafems.p18-tnsb-r3.fv2")
+        require_supported("nafems.nnb-r1.nl5")
     assert rejection.value.code == "benchmark_not_registered"
     with pytest.raises(ModelValidationError) as rejection:
         require_supported("nafems.p18-tnsb-r3.le1")
@@ -327,10 +329,14 @@ def test_catalogue_and_registry_stay_consistent():
                        type(next(iter(CATALOGUE.values())))(
                            "nafems.p18-tnsb-r3.fv2", "p", "3", "FV2", "modal",
                            CaseStatus.CANDIDATE, "still pending")})
-    assert len(BENCHMARK_REGISTRY) == 0
-    assert CATALOGUE["nafems.p18-tnsb-r3.fv2"].status is CaseStatus.CANDIDATE
-    assert CATALOGUE["nafems.nnb-r1.nl7"].status is CaseStatus.CANDIDATE
+    assert sorted(BENCHMARK_REGISTRY) == [
+        "nafems.nnb-r1.nl7.rise2-d.v1", "nafems.nnb-r1.nl7.turn1-d.v1",
+        "nafems.p18-tnsb-r3.fv2.v1"]
+    assert CATALOGUE["nafems.p18-tnsb-r3.fv2"].status is CaseStatus.SUPPORTED
+    assert CATALOGUE["nafems.nnb-r1.nl7"].status is CaseStatus.SUPPORTED
     assert BEAM_ID in REFERENCE_REGISTRY
+    assert "nafems.p18-tnsb-r3.fv2.theory.v1" in REFERENCE_REGISTRY
+    assert "nafems.nnb-r1.nl7.uy.v1" in REFERENCE_REGISTRY
 
 
 # ---------------------------------------------------------------- machinery (PR C)
@@ -351,9 +357,12 @@ TRACE_MODEL = validate_continuation_model({
 
 
 def fake_trace(pairs, *, status="converged", stopped_by="load_factor"):
-    steps = tuple(ContinuationStep(load, 0.05, 0.0, 2, 1e-12, 1e-12,
-                                   np.array([ux, uy]))
-                  for load, ux, uy in pairs)
+    # Step displacements are full global vectors (6 DOFs: A ux/uy, B ux/uy,
+    # C ux/uy); the queried observation rides on B.
+    steps = tuple(ContinuationStep(
+        load, 0.05, 0.0, 2, 1e-12, 1e-12,
+        np.array([0.0, 0.0, ux, uy, 0.0, 0.0]))
+        for load, ux, uy in pairs)
     return ContinuationResult(
         model=TRACE_MODEL, status=status, stopped_by=stopped_by,
         load_factors=tuple(step.load_factor for step in steps), steps=steps,
@@ -668,3 +677,124 @@ def test_four_outcomes_walkthrough_needs_no_plot():
             direction=QueryDirection.INCREASING, segment="whole", occurrence=2)))
     assert selected.checks[0].outcome in ("pass", "fail")
     assert selected.checks[0].observed == pytest.approx(-2.5)
+
+
+# ------------------------------------------------------ registered cases (D35)
+
+def fv2_document(elements=16):
+    ends = [(0, 5), (1.4645, 1.4645), (5, 0), (8.533, 1.4645),
+            (10, 5), (8.533, 8.533), (5, 10), (1.4645, 8.533)]
+    members = {}
+    for arm, (x, y) in enumerate(ends):
+        members[f"arm{arm}"] = {
+            "kind": "frame2d", "i": "O", "j": f"E{arm}",
+            "young_modulus": 200e9, "area": 0.125 ** 2,
+            "second_moment": 0.125 ** 4 / 12, "density": 8000.0,
+            "elements": elements}
+    nodes = {"O": [5, 5]}
+    nodes.update({f"E{arm}": [x, y] for arm, (x, y) in enumerate(ends)})
+    return {"schema_version": "1.4", "problem_type": "planar_structure",
+            "units": {"length": "m", "force": "N", "stress": "Pa"},
+            "model": {"nodes": nodes, "members": members,
+                      "supports": {f"E{arm}": {"ux": 0.0, "uy": 0.0}
+                                   for arm in range(8)}},
+            "loads": {}, "analysis": {"type": "modal", "modes": 16}}
+
+
+def nl7_document(counts=(8, 2, 6)):
+    column, short, rest = counts
+    nodes, names = {}, []
+    for k in range(column + 1):
+        nodes[f"c{k}"] = [0.0, 1.2 * k / column]
+        names.append(f"c{k}")
+    for k in range(1, short + 1):
+        nodes[f"s{k}"] = [0.24 * k / short, 1.2]
+        names.append(f"s{k}")
+    for k in range(1, rest + 1):
+        nodes[f"r{k}"] = [0.24 + 0.96 * k / rest, 1.2]
+        names.append(f"r{k}")
+    members = {f"m{i}": {"i": a, "j": b, "kind": "frame2d",
+                          "young_modulus": 71.74e9, "area": 6e-4,
+                          "second_moment": 2e-8}
+               for i, (a, b) in enumerate(zip(names, names[1:]))}
+    return {"schema_version": "1.14", "problem_type": "nonlinear_structure",
+            "units": {"length": "m", "force": "N", "stress": "Pa"},
+            "model": {"nodes": nodes, "members": members,
+                      "supports": {"c0": {"ux": 0.0, "uy": 0.0},
+                                   f"r{rest}": {"ux": 0.0, "uy": 0.0}}},
+            "loads": {"nodal": {f"s{short}": {"fy": -996.388888888889}}},
+            "analysis": {"control": {
+                "type": "arc_length", "arc_length": 0.4,
+                "min_arc_length": 0.00625, "max_arc_length": 0.4,
+                "target_load_factor": 32.0, "max_steps": 2500}}}
+
+
+def test_fv2_registered_case_verifies_against_the_closed_form():
+    pytest.importorskip("scipy.linalg")
+    from anf.application import run_modal
+    from anf.benchmarks import compare_spectrum
+    case = BENCHMARK_REGISTRY["nafems.p18-tnsb-r3.fv2.v1"]
+    result = run_modal(fv2_document(), {"count": 16})
+    assert not result.truncated
+    report = compare_spectrum(result, case)
+    assert report.case is case
+    assert len(report.checks) == 4
+    assert {check.outcome for check in report.checks} == {"pass"}
+    assert report.verification_status == "verification_passed"
+    errors = [round(check.error, 6) for check in report.checks]
+    assert errors[0] < 0.0005 and errors[2] < 0.0005
+    assert errors[1] < 0.002 and errors[3] < 0.006
+    assert any("cluster2: multiplicity=7" in w for w in report.warnings)
+    assert any("mode_shapes_unchecked" in w for w in report.warnings)
+    restored = BenchmarkReport.from_json(report.to_json())
+    assert restored == report
+
+
+def test_nl7_registered_cases_read_the_declared_branches():
+    from anf.benchmarks import compare_path_observation
+    from anf.nonlinear import follow_equilibrium_path
+    result = follow_equilibrium_path(nl7_document())
+    assert result.status == "converged"
+    assert result.stopped_by == "load_factor"
+    turn1 = compare_path_observation(result, BENCHMARK_REGISTRY[
+        "nafems.nnb-r1.nl7.turn1-d.v1"])
+    (check,) = turn1.checks
+    assert check.observed == pytest.approx(-0.492951, abs=1e-4)
+    assert check.outcome == "pass"
+    assert turn1.verification_status == "verification_passed"
+    assert len(turn1.candidates) == 1
+    assert turn1.candidates[0].direction is QueryDirection.DECREASING
+    rise2 = compare_path_observation(result, BENCHMARK_REGISTRY[
+        "nafems.nnb-r1.nl7.rise2-d.v1"])
+    (check,) = rise2.checks
+    assert check.observed == pytest.approx(-0.936964, abs=1e-4)
+    assert check.outcome == "pass"
+    assert rise2.candidates[0].direction is QueryDirection.INCREASING
+    assert rise2.verification_status == "verification_passed"
+    assert BenchmarkReport.from_json(turn1.to_json()) == turn1
+
+
+def test_nl7_registered_case_is_eligible_under_its_rounding_budget():
+    from anf.benchmarks import validate_case_references
+    for case_id in ("nafems.nnb-r1.nl7.turn1-d.v1",
+                    "nafems.nnb-r1.nl7.rise2-d.v1"):
+        case = BENCHMARK_REGISTRY[case_id]
+        assert validate_case_references(case) is case
+        assert not case.diagnostic
+
+
+def test_fv2_closed_form_is_derived_not_transcribed():
+    import math
+    scale = math.sqrt(200e9 * (0.125 ** 4 / 12) / (8000.0 * 0.125 ** 2))
+    scale /= 2 * math.pi * 25.0
+    roots = (math.pi ** 2, 3.926602313047807 ** 2,
+             (2 * math.pi) ** 2, 7.068582745628733 ** 2)
+    derived = [round(root * scale, 6) for root in roots]
+    case = BENCHMARK_REGISTRY["nafems.p18-tnsb-r3.fv2.v1"]
+    registered = [cluster[0] for cluster in case.reference_spectrum]
+    assert registered == sorted(set(registered))
+    for value in registered:
+        assert value in derived
+    published = [11.336, 17.709, 45.345, 57.390]
+    for value, reference in zip(sorted(set(registered)), published):
+        assert abs(value - reference) / reference < 3e-5
