@@ -234,16 +234,19 @@ class GeneratedDataset:
 
 def _environment() -> dict[str, str]:
     import platform
-    import sys
 
-    import scipy
     from importlib.metadata import PackageNotFoundError, version as _version
     try:
         anf_version = _version("ai-native-fem")
     except PackageNotFoundError:
         anf_version = "uninstalled"
+    try:  # the sparse extra is optional; the base install has no scipy
+        import scipy
+        scipy_version = scipy.__version__
+    except ModuleNotFoundError:
+        scipy_version = "absent"
     return {"python": platform.python_version(), "numpy": np.__version__,
-            "scipy": scipy.__version__, "anf": anf_version}
+            "scipy": scipy_version, "anf": anf_version}
 
 
 def generate_dataset(spec: GridSpec, *, dataset_id: str | None = None,
