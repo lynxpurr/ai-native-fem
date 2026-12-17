@@ -71,11 +71,15 @@ self-regression check records agreement with a prior result from this solver.
 | `plate.navier-31.v1` | Center deflection of the 0.2 m thick square on a 16 × 16 mesh. Relative error must be below 8%. |
 | `plate.thin-q4-navier-31.v1` | The 0.005 m thick square on an 8 × 8 mesh. The same comparison exposes about 98.90% error. This negative benchmark remains ineligible for an accuracy pass if its observed error changes. |
 | `plate.thin-q4-snapshot.v1` | Center deflection of the same thin case, compared with the rounded FE value in the [validation record](validation.md) at relative tolerance `1e-8`. Passing this check leaves the solve unverified. |
+| `nafems.p18-tnsb-r3.fv2.theory.v1` | Sixteen FV2 double-cross frequencies against the Euler–Bernoulli closed form [derived in methods.md](methods.md#the-fv2-double-cross-frequencies) (clusters 1/7/1/7, relative tolerance 1%). Analytic: the reference side carries no discretization; the budget covers the cluster centre offsets plus the frozen reconstruction's frame discretization. |
+| `nafems.nnb-r1.nl7.uy.v1` | Loaded-node deflection of the Lee frame at load factors 18.552 and 31.887, registered as raw `uy = -d*L` from the published `d` values (relative tolerances 1.2% and 0.75%). External comparison: three-digit published values plus the declared branch-selection convention and solver step sensitivity. |
 
 The plate records apply to `q4_full` and use a hard simply supported 1 m square
 with Young's modulus 70 GPa, Poisson ratio 0.3, shear factor 5/6 and uniform
 pressure 1000 Pa. Other Q4 inputs within the solver's domain remain unverified
-by this registry.
+by this registry. The two NAFEMS records serve the
+[benchmark layer](benchmarks.md#registered-cases) (schema 1.2 reports); the
+classical `verify_*` helpers do not select them.
 
 An automatic `mitc4_rectangle` report checks the equilibrium residual and
 returns `solved_unverified` after a successful solve. Explicit Q4 references

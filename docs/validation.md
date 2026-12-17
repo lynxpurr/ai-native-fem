@@ -475,12 +475,28 @@ battery freezes the machinery anchors, all synthetic or analytic:
   extremum and crossings interpolating to their targets;
 - catalogue rejections for unsupported physics (curved shells, skew and
   perforated geometries, plate vibration, thermal) and designed-but-
-  unregistered slots.
+  unregistered slots;
+- the registered real cases: the FV2 double cross verified against the
+  closed form (sixteen frequencies, four clusters, per-cluster error
+  bounds), the NL7 Lee frame read on both declared branches with the
+  observed deflections and candidate directions, the NL7 eligibility under
+  its declared rounding budget, and the closed form itself re-derived
+  inside the test (published agreement better than `3e-5`).
 
-No NAFEMS target values are registered yet: the accepted design (D33-7)
-requires source cards citing the original P18 (TNSB rev 3) and NNB (rev 1)
-editions before the FV2 and NL7 cases freeze their thresholds, and those
-editions are not in hand. The catalogue keeps both slots at `candidate`
-with that blocking reason. The exploratory review computations that
+The registry is no longer empty: three cases are registered (FV2 modal,
+NL7 turn-1 and final-rise continuation) and both catalogue slots flipped
+to `supported`. The source basis is the D35 amendment to the accepted
+design (D33-7): the original P18 (TNSB rev 3) and NNB (rev 1) editions are
+not in hand and will not be purchased, so FV2 registers against the
+Euler–Bernoulli closed form [derived in methods.md](methods.md#the-fv2-double-cross-frequencies)
+— corroborated by four independent public republications of the theory
+column — and NL7 registers as an external comparison of the published
+reference points with per-case rounding budgets, corroborated by the
+published input deck (reference load `EI/L^2`, RIKS stop 31.887) and the
+original Lee, Manuel and Rossow paper citation. The committee
+finite-element target columns of FV2 stay unregistered: their only open
+source is the DIANA verification manual. If an original edition ever
+enters the record, the upgrade lands as a dated bullet on the source
+cards, not as a rewrite. The exploratory review computations that
 motivated the design ([reviews/nafems-verification.md](../reviews/nafems-verification.md))
 register no references and set no thresholds.
