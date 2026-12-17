@@ -294,6 +294,24 @@ requires source cards citing the original P18 (TNSB rev 3) and NNB
 exploratory review numbers set no gates. The registry ships empty and
 the two designed slots stay marked candidate.
 
+## Registered benchmark cases in 0.1.0a22
+
+The first three cases enter `BENCHMARK_REGISTRY` under the amended
+source basis (public republications plus independent derivation; the
+originals are not in hand and were not purchased):
+
+- FV2, the pin-ended double cross: sixteen frequencies in four theory
+  clusters (multiplicity 1/7/1/7) against the Euler–Bernoulli closed
+  form derived in the methods record, corroborated by four independent
+  public republications to better than `3e-5`;
+- NL7, the Lee frame: loaded-node deflection at load factor 18.552 on
+  the descending branch past the first turn and at 31.887 on the final
+  rise, registered from the published `d` values with per-case rounding
+  budgets.
+
+The committee finite-element target columns of FV2 remain unregistered
+(single open source).
+
 ## Plate research
 
 The rectangular MITC4 implementation covers hard simply supported edges under
@@ -309,10 +327,10 @@ source review, mathematical specification and validation before inclusion.
 - **Advanced nonlinearity.** Follower loads for post-limit response on
   the continuation chassis (arc-length path following shipped with
   0.1.0a20); the finite-strain program per the research record.
-- **Registered benchmark cases.** FV2 and NL7 registration with frozen
-  thresholds once the original NAFEMS editions back their source cards
-  (the comparison layer shipped with 0.1.0a21); further catalogue slots
-  (NL5, NL1, R0003) follow their own design questions.
+- **Registered benchmark cases.** Further catalogue slots (NL5, NL1,
+  R0003) follow their own design questions (FV2 and NL7 registered in
+  0.1.0a22 under the amended source basis); the committee FE target
+  columns of FV2 wait on a second open source.
 - **Beyond small strain.** Finite-strain formulations and kinematic
   hardening, extending the corotational members and the J2 module.
 - **Refined elements.** MITC4 for clamped edges and general quadrilaterals
