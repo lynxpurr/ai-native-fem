@@ -8,15 +8,15 @@ statics for the planar frames, with consistent-mass modal, harmonic and
 transient dynamics, linearized elastic buckling for the planar models,
 small-strain J2 plasticity on the solid block, arc-length continuation
 past limit points for the planar models and an external benchmark
-comparison layer. The `v0.1.0a21` research prerelease ships the benchmark
-module: registered benchmark cases with pre-declared selection rules,
-repeated-frequency cluster comparison, path event queries with abstention
-semantics (schema 1.2 comparison reports; no NAFEMS case is registered
-yet — the source cards wait on the original editions, so the registry
-ships empty and the catalogue rejects unsupported physics
+comparison layer. The `v0.1.0a22` research prerelease registers the
+first benchmark cases: the NAFEMS FV2 pin-ended double cross measured
+against a derived Euler-Bernoulli closed form and the NL7 Lee frame read
+on its declared post-turn branches (the source basis is public
+republication plus independent derivation; the registry shipped empty in
+`v0.1.0a21` and the catalogue still rejects unsupported physics
 deterministically).
-[GitHub prerelease](https://github.com/lynxpurr/ai-native-fem/releases/tag/v0.1.0a21) ·
-[Release notes](docs/releases/0.1.0a21.md)
+[GitHub prerelease](https://github.com/lynxpurr/ai-native-fem/releases/tag/v0.1.0a22) ·
+[Release notes](docs/releases/0.1.0a22.md)
 
 ## What AI-native means here
 
@@ -42,11 +42,11 @@ check and reproduce every result without reading the source first.
 ## Install
 
 Create and activate a virtual environment with Python 3.11 or newer.
-Download `ai_native_fem-0.1.0a21-py3-none-any.whl` from the prerelease and
+Download `ai_native_fem-0.1.0a22-py3-none-any.whl` from the prerelease and
 run this command from the directory containing the wheel.
 
 ```sh
-python -m pip install "./ai_native_fem-0.1.0a21-py3-none-any.whl"
+python -m pip install "./ai_native_fem-0.1.0a22-py3-none-any.whl"
 ```
 
 The base installation provides the Python API and the `anf` command. Pip
@@ -67,9 +67,9 @@ print(result.deflection[-1])  # approximately 0.0126984 m
 ### Command line
 
 Get the example inputs from the matching source distribution on the release
-page or the `v0.1.0a21` tag. Run these commands from the directory containing
+page or the `v0.1.0a22` tag. Run these commands from the directory containing
 `examples/`. Choose a fresh output directory each time you solve.
-[Tagged cantilever input](https://github.com/lynxpurr/ai-native-fem/blob/v0.1.0a21/examples/models/cantilever.json)
+[Tagged cantilever input](https://github.com/lynxpurr/ai-native-fem/blob/v0.1.0a22/examples/models/cantilever.json)
 
 ```sh
 anf validate examples/models/cantilever.json --json
@@ -244,7 +244,7 @@ equilibrium path past limit points and snap-through, rolling back to the
 last committed equilibrium on failure and making no load-target promise
 (a healthy trace that exhausts its step budget ends `converged`). Get
 the entry points from the matching source distribution or the
-`v0.1.0a21` tag.
+`v0.1.0a22` tag.
 
 ```python
 from anf.nonlinear import follow_equilibrium_path
@@ -295,7 +295,7 @@ collapse fails clearly with a rolled-back state. The material-point update
 Install the wheel with the `mcp` extra to enable the server.
 
 ```sh
-python -m pip install "./ai_native_fem-0.1.0a21-py3-none-any.whl[mcp]"
+python -m pip install "./ai_native_fem-0.1.0a22-py3-none-any.whl[mcp]"
 ```
 
 Configure your client to launch `anf-mcp --workspace PATH`. Use an existing
@@ -393,7 +393,7 @@ ranges. [Verification guide](docs/verification.md) · [Validation record](docs/v
 ## Status and roadmap
 
 The package advances as a line of research prereleases — `v0.1.0a2`
-through `v0.1.0a21` so far — where each capability family is designed,
+through `v0.1.0a22` so far — where each capability family is designed,
 verified and released behind its own gate: schemas 1.0–1.14, from the
 verified cantilever and MITC4 baseline through planar and spatial
 structures, modal, forced-dynamics and buckling analyses, composite,
