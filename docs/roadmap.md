@@ -312,6 +312,23 @@ originals are not in hand and were not purchased):
 The committee finite-element target columns of FV2 remain unregistered
 (single open source).
 
+## Teacher datasets and projection POD in 0.1.0a23
+
+The data line opens with the teacher inside the repository: the released
+mitc4 plate solver generates frozen-grid datasets recorded in a manifest
+contract (stable-field digests, environment block, machine-readable
+parameter-stratified folds with no randomness, failed samples kept and
+never fitted). `fit_pod` selects the smallest rank whose worst
+validation-fold per-point projection error meets the frozen `1e-4` —
+energy fractions are recorded in parallel and are never the criterion —
+and `evaluate_rom` projects an FEM deflection field with prior
+`isfinite` box checks (`not_fit` > `outside_domain` >
+`reconstructed`). The layer deliberately contains **no
+parameter-to-field prediction operator**: that question, and the neural
+surrogates behind it, is the next gate's. The verdict vocabulary stays
+disjoint from the verification four states, and the 1e-4 threshold is a
+teacher-consistency figure, not physical accuracy.
+
 ## Plate research
 
 The rectangular MITC4 implementation covers hard simply supported edges under
@@ -335,6 +352,7 @@ source review, mathematical specification and validation before inclusion.
   hardening, extending the corotational members and the J2 module.
 - **Refined elements.** MITC4 for clamped edges and general quadrilaterals
   with independent verification.
-- **Data and surrogates.** Public datasets, reduced-order models and
-  neural surrogates evaluated against the same independent verification
-  anchors as the direct solvers.
+- **Data and surrogates.** Parameter-to-field prediction and neural
+  surrogates on top of the 0.1.0a23 dataset/manifest/projection
+  contracts, evaluated against the same independent verification anchors
+  as the direct solvers.
