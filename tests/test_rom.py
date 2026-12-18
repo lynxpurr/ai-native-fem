@@ -204,6 +204,8 @@ def test_generation_script_writes_a_reproducible_manifest(tmp_path, capsys):
     import runpy
 
     script = ROOT / "scripts/data_generation/generate_plate_dataset.py"
+    if not script.exists():
+        pytest.skip("the generation script ships in the sdist only")
     argv = sys.argv
     try:
         for arguments in (["generate_plate_dataset.py", str(tmp_path / "run1"),
