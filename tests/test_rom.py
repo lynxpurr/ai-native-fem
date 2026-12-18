@@ -9,8 +9,14 @@ projection monotone in the rank), the verdict precedence and box semantics
 vocabulary isolation from the verification four states, and the report
 JSON round trip. The teacher is the released plate solver itself.
 """
+import json
+import sys
+from pathlib import Path
+
 import numpy as np
 import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
 
 from anf import Plate
 from anf.plate import PlateResult, solve_plate
@@ -192,3 +198,32 @@ def test_snapshot_dimension_mismatch_raises(fitted, dataset):
         evaluate_rom(fitted, dataset.manifest, pressure=1000.0,
                      parameters={"thickness": 0.03, "poisson_ratio": 0.3,
                                  "length_x": 1.0}, result=coarse)
+
+
+def test_generation_script_writes_a_reproducible_manifest(tmp_path, capsys):
+    import runpy
+
+    script = ROOT / "scripts/data_generation/generate_plate_dataset.py"
+    if not script.exists():
+        pytest.skip("the generation script ships in the sdist only")
+    argv = sys.argv
+    try:
+        for arguments in (["generate_plate_dataset.py", str(tmp_path / "run1"),
+                           "--grid", "small", "--fit"],
+                          ["generate_plate_dataset.py", str(tmp_path / "run2"),
+                           "--grid", "small"]):
+            sys.argv = arguments
+            with pytest.raises(SystemExit) as exit_info:
+                runpy.run_path(str(script), run_name="__main__")
+            assert exit_info.value.code == 0
+    finally:
+        sys.argv = argv
+    out = capsys.readouterr().out
+    assert "dataset:" in out and "digest:" in out
+    first = next(iter((tmp_path / "run1").glob("*.json")))
+    second = next(iter((tmp_path / "run2").glob("*.json")))
+    manifest_a = json.loads(first.read_text(encoding="utf-8"))
+    manifest_b = json.loads(second.read_text(encoding="utf-8"))
+    assert manifest_a["dataset_digest"] == manifest_b["dataset_digest"]
+    assert {s["fold"] for s in manifest_a["samples"]} == {"train", "validation", "test"}
+    assert all(s["solve_status"] == "solved" for s in manifest_a["samples"])

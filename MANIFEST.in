@@ -22,3 +22,4 @@ include schemas/model-v1.8.json
 include schemas/model-v1.9.json
 include schemas/model-v1.10.json
 include schemas/model-v1.11.json
+recursive-include scripts *.py
