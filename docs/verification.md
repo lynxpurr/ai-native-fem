@@ -124,3 +124,13 @@ before solving.
 | diagnostic case | Permanently `solved_unverified` regardless of its numbers |
 
 Schema 1.0 and 1.1 reports and their round trips are unchanged.
+
+## Projection reports (schema 1.3, outside this contract)
+
+The [ROM layer](rom-data.md) emits schema 1.3 projection reports. They
+are deliberately **not** verification reports: their verdicts
+(`not_fit`, `outside_domain`, `reconstructed`) never enter the four-state
+vocabulary above, a projection says nothing about independent accuracy,
+and the comparison semantics (FEM snapshot in the signature, prior box
+rejection, zero-load and energy-floor branches) live in the ROM guide.
+
