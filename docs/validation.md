@@ -500,3 +500,39 @@ enters the record, the upgrade lands as a dated bullet on the source
 cards, not as a rewrite. The exploratory review computations that
 motivated the design ([reviews/nafems-verification.md](../reviews/nafems-verification.md))
 register no references and set no thresholds.
+
+## Teacher datasets and projection POD
+
+`tests/test_rom.py` exercises the ANF-022 layer (design D37). The
+teacher is the released plate solver itself, so the machine anchors are
+contract-level rather than physical:
+
+- the family gate rejects every family but `plate_mitc4_hss.v1`
+  deterministically, and grid specs validate (ordering, positivity,
+  nonzero pressure scaling, mesh shape);
+- regeneration reproduces the manifest digest and the snapshot bytes on
+  the same platform and environment; the digest covers stable fields
+  only, with wall clocks recorded but excluded;
+- the split rederives from the machine-readable rule sample by sample
+  with no randomness anywhere; failed samples (construction or solve
+  failures at the teacher) keep their codes and folds and never enter a
+  basis;
+- `fit_pod` selects the smallest rank whose worst validation-fold
+  per-point error meets the frozen `1e-4`, training projection error is
+  monotone in the rank (Frobenius), and a dataset whose validation fold
+  never meets the threshold fails the fit rather than loosening it;
+- evaluation covers the verdict precedence (`not_fit` >
+  `outside_domain` > `reconstructed`), the `isfinite` guard before box
+  checks (a naive comparison admits NaN), zero-load `not_applicable`
+  rows with the absolute residual, the energy floor switching to
+  `scaled_absolute`, and the report JSON round trip;
+- the ROM vocabulary stays disjoint from the verification four states,
+  and the generation script regenerates the demo dataset reproducibly
+  (skipped in the installed-package legs, which stage only `tests/` and
+  `examples/` from the source distribution).
+
+The layer evaluates **projections of FEM snapshots**; it contains no
+parameter-to-field prediction operator, and the 1e-4 threshold is a
+teacher-consistency figure — the teacher itself carries about 1.5e-3
+against the continuous series (see the MITC4 record above). See the
+[ROM data guide](rom-data.md).
