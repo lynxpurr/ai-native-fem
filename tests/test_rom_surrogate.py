@@ -284,12 +284,20 @@ def test_vocabulary_stays_outside_the_verification_states():
     assert set(VERDICTS).isdisjoint(verification)
 
 
-def test_demo_script_fits_both_regressors_on_site():
-    import subprocess
+def test_demo_script_fits_both_regressors_on_site(capsys):
+    import runpy
     script = ROOT / "scripts" / "surrogates" / "fit_surrogate_demo.py"
-    run = subprocess.run([sys.executable, str(script), "--grid", "small"],
-                         capture_output=True, text=True, check=True)
-    out = run.stdout
+    if not script.exists():
+        pytest.skip("the surrogate demo script ships in the sdist only")
+    argv = sys.argv
+    try:
+        sys.argv = ["fit_surrogate_demo.py", "--grid", "small"]
+        with pytest.raises(SystemExit) as exit_info:
+            runpy.run_path(str(script), run_name="__main__")
+        assert exit_info.value.code == 0
+    finally:
+        sys.argv = argv
+    out = capsys.readouterr().out
     assert "[ridge] test worst pmax" in out and "[mlp] test worst pmax" in out
     assert "payload round-trip: ok" in out
-    assert not list((ROOT / "scripts" / "surrogates").glob("*.json"))
+    assert not list(script.parent.glob("*.json"))
