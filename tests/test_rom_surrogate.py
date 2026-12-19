@@ -11,6 +11,7 @@ tolerance, the guards, the vocabulary isolation and the JSON round-trip
 invariants. Weights and bases never ship — everything fits on site.
 """
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -281,3 +282,22 @@ def test_vocabulary_stays_outside_the_verification_states():
                     "solved_unverified", "not_run"}
     assert set(VERDICTS) == {"not_fit", "outside_domain", "reconstructed"}
     assert set(VERDICTS).isdisjoint(verification)
+
+
+def test_demo_script_fits_both_regressors_on_site(capsys):
+    import runpy
+    script = ROOT / "scripts" / "surrogates" / "fit_surrogate_demo.py"
+    if not script.exists():
+        pytest.skip("the surrogate demo script ships in the sdist only")
+    argv = sys.argv
+    try:
+        sys.argv = ["fit_surrogate_demo.py", "--grid", "small"]
+        with pytest.raises(SystemExit) as exit_info:
+            runpy.run_path(str(script), run_name="__main__")
+        assert exit_info.value.code == 0
+    finally:
+        sys.argv = argv
+    out = capsys.readouterr().out
+    assert "[ridge] test worst pmax" in out and "[mlp] test worst pmax" in out
+    assert "payload round-trip: ok" in out
+    assert not list(script.parent.glob("*.json"))
