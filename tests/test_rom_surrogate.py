@@ -11,6 +11,7 @@ tolerance, the guards, the vocabulary isolation and the JSON round-trip
 invariants. Weights and bases never ship — everything fits on site.
 """
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -281,3 +282,14 @@ def test_vocabulary_stays_outside_the_verification_states():
                     "solved_unverified", "not_run"}
     assert set(VERDICTS) == {"not_fit", "outside_domain", "reconstructed"}
     assert set(VERDICTS).isdisjoint(verification)
+
+
+def test_demo_script_fits_both_regressors_on_site():
+    import subprocess
+    script = ROOT / "scripts" / "surrogates" / "fit_surrogate_demo.py"
+    run = subprocess.run([sys.executable, str(script), "--grid", "small"],
+                         capture_output=True, text=True, check=True)
+    out = run.stdout
+    assert "[ridge] test worst pmax" in out and "[mlp] test worst pmax" in out
+    assert "payload round-trip: ok" in out
+    assert not list((ROOT / "scripts" / "surrogates").glob("*.json"))
