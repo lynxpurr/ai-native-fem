@@ -531,8 +531,47 @@ contract-level rather than physical:
   (skipped in the installed-package legs, which stage only `tests/` and
   `examples/` from the source distribution).
 
-The layer evaluates **projections of FEM snapshots**; it contains no
-parameter-to-field prediction operator, and the 1e-4 threshold is a
-teacher-consistency figure — the teacher itself carries about 1.5e-3
+The layer evaluates **projections of FEM snapshots**; the 1e-4 threshold
+is a teacher-consistency figure — the teacher itself carries about 1.5e-3
 against the continuous series (see the MITC4 record above). See the
 [ROM data guide](rom-data.md).
+
+## Predictive POD surrogates
+
+`tests/test_rom_surrogate.py` exercises the ANF-023 layer (design D39)
+on the same frozen demo grid (digest-anchored on the platform that ran
+it; cross-platform comparisons go through thresholds, not bytes):
+
+- the frozen-grid anchors hold for both regressors: rank 4 under the
+  train-only selection caliber (trail `r4 ≈ 7.201e-5`), and the test-fold
+  worst per-point error meets the pre-implementation frozen bounds —
+  ridge ≤ 6e-2, MLP ≤ 1.5e-2 with the parallel rel-L2 ≤ 2e-2 and the
+  truncation-floor anchor `4.328e-5` (the deployed basis floor, asserted
+  within a quantified tolerance rather than bitwise);
+- pressure semantics are exact where the physics is: prediction at q′
+  equals q′/q times the prediction at q to machine precision, a fresh
+  teacher solve at q′=2500 on test-fold box parameters agrees within the
+  MLP bound, negative q flips the sign exactly, q=0 returns the exact
+  zero field, and a finite q that would overflow the prediction is
+  rejected deterministically (the reachable envelope at the box corner
+  stays finite and is recorded);
+- box and NaN semantics mirror the projection layer (`isfinite` first,
+  box edges never over-reject, non-finite pressure rejected), the split
+  rederives from the manifest rule, and no selection step touches the
+  test fold;
+- the manual backprop passes a central-difference gradient check at
+  sampled entries, same-process refits agree at machine tolerance, and
+  the fit guards reject splits without >=3 training or >=1 validation
+  samples;
+- payloads round-trip as JSON (`allow_nan=False`), pin
+  `is_estimate: true`, version as `pod-prediction-v1` (schema 1.4) and
+  keep the verdict vocabulary disjoint from the verification four
+  states; the demo script fits both regressors on site and writes
+  nothing.
+
+The bounds quote the frozen dataset's test fold only; one measured
+off-grid interior point sits at 3.6e-2 (inside the ridge bound, outside
+the MLP test-fold figure) and is recorded rather than hidden. Every
+surrogate number is a teacher-consistency figure under the same
+composite chain as above — no physical-accuracy claim is made. See the
+[surrogate guide](rom-surrogate.md).
