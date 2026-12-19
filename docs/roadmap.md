@@ -331,6 +331,23 @@ surrogates behind it, is the next gate's. The verdict vocabulary stays
 disjoint from the verification four states, and the 1e-4 threshold is a
 teacher-consistency figure, not physical accuracy.
 
+## Predictive POD surrogates in 0.1.0a24
+
+Parameter-to-field prediction arrives on the 0.1.0a23 contracts:
+snapshots are normalized by the Kirchhoff bending scale `q·lx⁴/(E·t³)`
+before the SVD (the raw variant fails by three orders of magnitude —
+archived design probes), the rank is selected on the validation fold in
+physical space with a train-only selection SVD, and two numpy-only
+regressors compete on the coefficients: a fixed-dictionary ridge and a
+manual-backprop `tanh(8)` MLP with frozen hyperparameters. Acceptance
+bounds were frozen from probe measurements before implementation
+(ridge ≤ 6e-2, MLP ≤ 1.5e-2 worst per-point on the test fold, rel-L2 in
+parallel); pressure is analytic through the scale (exact zero field at
+q=0, exact sign flip for negative q, deterministic rejection on
+overflow). Predictions are versioned `pod-prediction-v1`, always carry
+`is_estimate: true` and never impersonate verified solutions; weights
+and bases are never distributed — everything fits on site, numpy only.
+
 ## Plate research
 
 The rectangular MITC4 implementation covers hard simply supported edges under
@@ -354,7 +371,7 @@ source review, mathematical specification and validation before inclusion.
   hardening, extending the corotational members and the J2 module.
 - **Refined elements.** MITC4 for clamped edges and general quadrilaterals
   with independent verification.
-- **Data and surrogates.** Parameter-to-field prediction and neural
-  surrogates on top of the 0.1.0a23 dataset/manifest/projection
-  contracts, evaluated against the same independent verification anchors
-  as the direct solvers.
+- **Data and surrogates.** Neural-operator experiments (FNO, DeepONet)
+  against the same frozen dataset/fold/metric contracts as the shipped
+  ridge and MLP baselines (prediction itself shipped with 0.1.0a24),
+  including training and data-generation cost in every comparison.
