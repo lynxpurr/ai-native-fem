@@ -12,9 +12,11 @@ the capabilities by version and outline future research. See
 - Wheel and source distribution installation tests on Linux Python 3.11/3.12
   and Windows Python 3.12.
 - Dependency advisory checking and reviewed dependency/Actions update PRs.
-- Investigate fine-mesh beam conditioning using analytical displacement, force
-  balance and the original residual requirement. Model-size limits alone do not
-  guarantee a solve.
+- Fine-mesh beam conditioning investigated: on very fine cantilever meshes the
+  free-DOF residual gate reaches the floating-point cancellation floor of the
+  residual computation itself — a rounding bound, not a solver divergence. The
+  declared model-size cap keeps solves where the residual gate stays meaningful;
+  analytical displacement and force balance remain the cross-checks.
 
 The 0.1.0a3 prerelease includes verification reports and rectangular MITC4.
 Both public distributions were downloaded, checked against the approved CI
