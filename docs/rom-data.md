@@ -3,8 +3,10 @@
 Use the `anf.rom` layer to generate a teacher dataset from the released
 plate solver, freeze its contract in a manifest, fit a POD basis with a
 validation-fold rank rule, and evaluate an FEM deflection field as a
-projection against that basis. The layer is a Python interface; the CLI
-and MCP do not expose it.
+projection against that basis. Parameter-to-field prediction lives in
+the same package now — see [Predictive POD surrogates](rom-surrogate.md)
+(`fit_surrogate` / `predict_field`, ANF-023). The layer is a Python
+interface; the CLI and MCP do not expose it.
 
 ```python
 from anf.rom import (PLATE_MITC4_HSS_V1, GridSpec, evaluate_rom, fit_pod,
@@ -65,9 +67,10 @@ loosening the threshold. Generalization claims quote the test fold only.
 ## Projection evaluation — not prediction
 
 `evaluate_rom` **projects an FEM deflection field onto the basis**; the
-snapshot is in the signature. There is no parameter-to-field prediction
-operator in this layer, by design: that question belongs to a future
-gate. The report carries:
+snapshot is in the signature. It is not a prediction operator;
+parameter-to-field prediction is a separate payload family
+(`pod-prediction-v1`, [rom-surrogate](rom-surrogate.md)). The report
+carries:
 
 | Field | Meaning |
 | --- | --- |
@@ -95,8 +98,10 @@ sampled and audited points, not a uniform error bound.
 
 ## Out of scope
 
-Parameter-to-field prediction (coefficient interpolation or reduced equations), deep surrogates, GPUs, distributing fitted bases as binary
+Deep-learning frameworks (the surrogate regressors are numpy-only, ANF-023 design D39), GPUs, distributing fitted bases or weights as binary
 artifacts, and loading pre-existing weight files are all out of scope;
 `scripts/data_generation/generate_plate_dataset.py` regenerates the demo
-dataset on the fly and writes only the manifest JSON. The design record
-(ANF-022, D37) governs; the repository inventory registers every file.
+dataset on the fly and writes only the manifest JSON, and
+`scripts/surrogates/fit_surrogate_demo.py` fits both regressors on site
+without writing anything. The design records (ANF-022 D37, ANF-023 D39)
+govern; the repository inventory registers every file.
