@@ -134,3 +134,27 @@ matrix and advisory run links with the receipt.
 Keep issued tags and assets fixed. If a release must be withdrawn, record the
 affected version and digests, explain the problem and point users to a known
 good version. Publish any fix using a new version and new assets.
+
+## Stable releases
+
+A stable release is a non-prerelease version number for which the freeze
+policies in this section are in effect. The trove classifier stays
+`Development Status :: 4 - Beta`; a stable 0.x number is not a
+production-maturity claim.
+
+Entry conditions: the prerelease chain is green with per-version anonymous
+download re-verification; the [validation record](validation.md) covers the
+shipping version; the supported-interfaces audit above is complete; and this
+section is in place.
+
+Freeze policy for stable 0.1.x: bugfixes only. The documented surfaces — the
+supported-interfaces table above, the model schemas 1.0 through 1.14 and their
+artifact contracts — do not gain, lose or change meaning within 0.1.x; such
+changes land in 0.2.0. A bugfix that restores documented behaviour (including
+relaxing an erroneous rejection) is allowed and records a before/after
+accept-reject pair in the release notes; behaviour outside the documented
+surface is a defect and may be fixed.
+
+Marking: a stable draft is created with the prerelease flag explicitly false
+and published from it; the release evidence records `isPrerelease` and
+`isDraft` both false for the published release.

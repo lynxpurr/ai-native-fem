@@ -375,3 +375,11 @@ source review, mathematical specification and validation before inclusion.
   against the same frozen dataset/fold/metric contracts as the shipped
   ridge and MLP baselines (prediction itself shipped with 0.1.0a24),
   including training and data-generation cost in every comparison.
+
+## Convergence to 0.1.0
+
+The prerelease chain (0.1.0a3 through 0.1.0a24) closes with v0.1.0, the
+first non-prerelease version: the documented interface and schema surfaces
+freeze there under the [release policy](release-policy.md#stable-releases),
+bugfixes ride 0.1.x, and surface changes wait for 0.2.0. The planned-research
+entries above are candidates for that later work, not for the frozen surface.
