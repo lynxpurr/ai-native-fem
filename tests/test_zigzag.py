@@ -1,4 +1,4 @@
-"""ANF-031 PR B: the zig-zag element, schema 1.12 and the strip battery.
+"""ANF-031: the zig-zag element, schema 1.15 and the strip battery.
 
 The reference is a clean-room derivation (design record D43-7; the private
 research line's solver-defect lesson is a stated input, not reused code):
@@ -65,7 +65,9 @@ from anf.structures import StructureSolveError
 from anf.zigzag import (
     PlateZigZagResult,
     ZigZagLayout,
+    ZZField,
     _solve_zigzag,
+    recover_zz_field,
     solve_laminated_plate_zigzag,
     transverse_shear_profile,
     zigzag_element
@@ -657,16 +659,16 @@ def test_c4_dense_and_sparse_paths_agree():
         dense.strain_energy)
 
 
-# --- schema 1.12: the declaration envelope ------------------------------------
+# --- schema 1.15: the declaration envelope ------------------------------------
 
 def _zigzag_document():
-    """A valid schema 1.12 declaration: a [0/90/0] plate under pressure."""
+    """A valid schema 1.15 declaration: a [0/90/0] plate under pressure."""
     ply = {"material": {"kind": "orthotropic", "young_modulus_1": 25.0e9,
                         "young_modulus_2": 1.0e9, "poisson_ratio_12": 0.25,
                         "shear_modulus_12": 0.5e9},
            "transverse_shear_13": 0.5e9, "transverse_shear_23": 0.2e9}
     return {
-        "schema_version": "1.12",
+        "schema_version": "1.15",
         "problem_type": "laminated_plate_zz",
         "units": {"length": "m", "force": "N", "stress": "Pa"},
         "model": {
@@ -717,6 +719,117 @@ def test_public_and_internal_entries_agree_and_hash_identically():
     assert internal.input_hash == public.input_hash
     assert internal.input_hash == canonical_laminated_plate_zz_input_hash(spec)
     assert np.array_equal(internal.displacement, public.displacement)
+
+
+# --- PR C: recover_zz_field / ZZField -------------------------------------------
+
+def test_recover_zz_field_contract_and_default_grid():
+    """The ZZField contract: shapes, the default z grid, levels and angles."""
+    result = solve_laminated_plate_zigzag(_zigzag_document())
+    field = recover_zz_field(result, x=0.2)
+    assert isinstance(field, ZZField)
+    assert field.x == 0.2
+    # default grid: 201 uniform points across the laminate thickness
+    assert len(field.z_values) == 201
+    half = result.laminate.thickness / 2.0
+    assert field.z_values[0] == pytest.approx(-half)
+    assert field.z_values[-1] == pytest.approx(half)
+    # n + 1 interface levels bottom-to-top and the per-ply orientations
+    assert len(field.levels) == 4
+    assert field.levels[0] == pytest.approx(-half)
+    assert field.levels[-1] == pytest.approx(half)
+    assert field.ply_angles_deg == (0.0, 90.0, 0.0)
+    for name in ("tau_xz", "sigma_x", "sigma_z"):
+        assert getattr(field, name).shape == field.z_values.shape
+    # the top face is the traction-free anchor of the sigma_z recovery
+    assert field.sigma_z[-1] == pytest.approx(0.0)
+    # the tau profile is the transverse_shear_profile contract
+    expected = transverse_shear_profile(result.mesh, result.displacement,
+                                        result.laminate, 0.2, field.z_values)
+    assert np.array_equal(field.tau_xz, expected)
+    # the grid is validated, not silently reshaped
+    with pytest.raises(ValueError):
+        recover_zz_field(result, x=0.2, z_values=[half])
+    with pytest.raises(ValueError):
+        recover_zz_field(result, x=0.2, z_values=half)
+
+
+@pytest.mark.parametrize("ny", [2, 3])
+def test_recover_zz_field_pressure_closure(ny):
+    """The top-anchored sigma_z closes on the applied pressure at the bottom.
+
+    The schema 1.15 pressure convention applies the uniform load on the
+    bottom face along +e3 and leaves the top face traction-free; the
+    recovery integrates the transverse shear divergence down from that
+    free top face, so the bottom-face value closes on minus the applied
+    pressure.  Both row parities run: ny = 2 puts the centre line on a row
+    edge (the x-side evaluation takes the row-above edge values, the
+    y-side difference straddles the centre line), ny = 3 puts it on the
+    centre of the centre row.  A nx = 32 variant of the round-trip
+    declaration: the closure rides on the symmetric differences of the
+    flanking element centres.
+    """
+    doc = _zigzag_document()
+    doc["model"]["nx"] = 32
+    doc["model"]["ny"] = ny
+    pressure = doc["loads"]["pressure"]
+    result = solve_laminated_plate_zigzag(doc)
+    half = result.laminate.thickness / 2.0
+    field = recover_zz_field(result, x=0.2,
+                             z_values=np.linspace(-half, half, 401))
+    assert field.sigma_z[-1] == pytest.approx(0.0)
+    assert field.sigma_z[0] == pytest.approx(-pressure, rel=5e-2)
+
+
+def test_recover_zz_field_matches_strip_reference():
+    """The public recovery against the clean-room reference, [0/90/0] a/h=4.
+
+    The battery measures its own in-test recovery with the same frozen
+    thresholds: tau <= 12% at a/4 (battery 10.71%), recovered sigma_z <= 2%
+    at a/2 (battery 0.90%).  The public top-anchored sigma_z profile
+    differs from the battery's bottom-anchored one only by the closure
+    constant of the same integral, and the bottom value closes on the
+    applied load amplitude -q0 sin(pi x/a) = -q0 at x = a/2.
+    """
+    pytest.importorskip("scipy.linalg")
+    result, reference = _battery_case(LAYUPS["0100"], 4.0, BATTERY_NX)
+    a = 4.0 * H
+    field = recover_zz_field(result, x=a / 2.0, z_values=Z_GRID)
+    tau_ref = np.array([reference.fields(a / 4.0, z)["tau_xz"] for z in Z_GRID])
+    tau_fem = recover_zz_field(result, x=a / 4.0, z_values=Z_GRID).tau_xz
+    assert (np.linalg.norm(tau_fem - tau_ref) / np.linalg.norm(tau_ref)) <= 0.12
+    sig_ref = np.array([reference.fields(a / 2.0, z)["sigma_z"] for z in Z_GRID])
+    assert (np.linalg.norm(field.sigma_z - sig_ref)
+            / np.linalg.norm(sig_ref)) <= 0.02
+    assert field.sigma_z[0] == pytest.approx(-Q0, rel=5e-2)
+
+
+def test_recover_zz_field_sigma_x_agrees_with_element_centre_recovery():
+    """sigma_x at the ply surfaces of an element centre equals its stresses.
+
+    At the centre of element (i = 2, j = 1) the ZZField sigma_x at every
+    ply's lower surface (and at the top face) reproduces that element's
+    element_ply_stresses[..., 0]: the same constitutive recovery through a
+    different code path (the element centre evaluates with xi = eta = 0
+    constants, the profile computes the same derivatives from the
+    interpolated shape functions).  The upper surfaces of interior plies
+    sit on shared interfaces where the recovery's layer convention (the
+    layer containing z; an exact interface value belongs to the ply above)
+    crosses layers, so the comparison pairs the lower surfaces — whose
+    layer is unambiguous — plus the top face.
+    """
+    result = solve_laminated_plate_zigzag(_zigzag_document())
+    layout = result.mesh
+    element = layout.ny // 2 * layout.nx + 2          # centre row, i = 2
+    width = layout.lx / layout.nx
+    x = (2 + 0.5) * width                            # that element's centre
+    levels = list(result.laminate.levels())
+    surfaces = np.array([levels[k][1] for k in range(layout.ply_count)]
+                        + [levels[-1][2]])
+    field = recover_zz_field(result, x=x, z_values=surfaces)
+    expected = np.append(result.element_ply_stresses[element, :, 0, 0],
+                         result.element_ply_stresses[element, -1, 1, 0])
+    assert np.allclose(field.sigma_x, expected, rtol=1e-12, atol=1e-14)
 
 
 # --- C5: the failure codes (the family convention) ---------------------------
@@ -771,21 +884,21 @@ def test_unsupported_pattern_is_singular():
 
 
 def test_schema_file_and_packaging_inventory():
-    schema_path = ROOT / "schemas" / "model-v1.12.json"
+    schema_path = ROOT / "schemas" / "model-v1.15.json"
     manifest_path = ROOT / "MANIFEST.in"
     inventory_path = ROOT / ".github" / "workflows" / "release-files.json"
     if not (schema_path.exists() and manifest_path.exists()
             and inventory_path.exists()):
         pytest.skip("schemas and the packaging inventory ship in the sdist only")
     schema = json.loads(schema_path.read_text())
-    assert schema["properties"]["schema_version"]["const"] == "1.12"
+    assert schema["properties"]["schema_version"]["const"] == "1.15"
     assert schema["properties"]["problem_type"]["const"] == "laminated_plate_zz"
     assert set(schema["required"]) == {
         "schema_version", "problem_type", "units", "model", "supports", "loads",
         "analysis"}
-    assert "include schemas/model-v1.12.json" in manifest_path.read_text()
+    assert "include schemas/model-v1.15.json" in manifest_path.read_text()
     inventory = json.loads(inventory_path.read_text())
-    assert "schemas/model-v1.12.json" in inventory["source_distribution"]
+    assert "schemas/model-v1.15.json" in inventory["source_distribution"]
     assert "tests/test_zigzag.py" in inventory["source_distribution"]
     assert "anf/zigzag.py" in inventory["package"]
 

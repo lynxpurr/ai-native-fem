@@ -175,6 +175,23 @@ carrying the load factor, arc length, load increment, iteration count,
 residual, constraint residual and the full displacement — and is not an
 artifact.
 
+Schema 1.15 adds `laminated_plate_zz` declarations; use
+`anf.model.validate_laminated_plate_zz_model` and
+`anf.zigzag.solve_laminated_plate_zigzag`. The model is one coplanar
+rectangle (`lx`/`ly`, element counts `nx >= 2` and `ny >= 1`, a 2400-DOF
+cap; a one-element-wide row is the strip calibre of the
+cylindrical-bending battery) with a bottom-to-top stack of 2..8
+equal-thickness cross-ply plies at exactly 0 or 90 degrees, inline
+isotropic or orthotropic materials and per-ply transverse shear moduli.
+Supports are a bending rule (`clamped` or `hard_simply_supported`), an
+in-plane mount (`minimal`, `edge_fixed` or `prescribed_only`) and per-node
+prescribed values over the 25 zig-zag DOF names (`ux0..ux3`, `cx1..cx7`,
+`uy0..uy3`, `cy1..cy7`, `w` — the hats exist up to the interior interfaces
+of the actual ply count). The result carries per-ply surface stresses and
+transverse shear and is returned in memory, not an artifact;
+`anf.zigzag.recover_zz_field` returns the `ZZField` through-thickness
+profiles of a solve (also in memory).
+
 The reader checks model-derived array names, shapes, units and positions,
 then compares member lengths and NPY headers before loading numeric data.
 Arrays use C-order little-endian float64 in NPY 1.0 members of a single-volume
