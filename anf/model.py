@@ -935,7 +935,7 @@ def _zigzag_pattern_fixed(nx, ny, bending, mount, ply_count):
 
 
 def _zigzag_material(value, path):
-    """Validate the schema 1.12 material block: 0/90 cross-ply, equal plies.
+    """Validate the schema 1.15 material block: 0/90 cross-ply, equal plies.
 
     Reuses the 1.9 laminate normalization and adds the zig-zag restrictions:
     plies at exactly 0 or 90 degrees (``invalid_angle``), a ply count of
@@ -959,7 +959,7 @@ def _zigzag_material(value, path):
 
 
 def _zigzag_supports_loads(supports, loads, nodes, ply_count, nx, ny):
-    """Normalize the schema 1.12 supports and loads blocks."""
+    """Normalize the schema 1.15 supports and loads blocks."""
     supports = _fields(supports, "/supports", ("bending",),
                        {"inplane_mount": "minimal", "prescribed": {}})
     bending = _choice(supports["bending"], "/supports/bending", _FLAT_BENDING,
@@ -1009,7 +1009,7 @@ def _zigzag_supports_loads(supports, loads, nodes, ply_count, nx, ny):
 
 
 def _zigzag(parameters, supports, loads):
-    """Validate a schema 1.12 zig-zag laminated plate declaration.
+    """Validate a schema 1.15 zig-zag laminated plate declaration.
 
     ``nx >= 2`` and ``ny >= 1``: a one-element-wide row is the strip calibre
     of the cylindrical-bending battery and stays a legal declaration.  The
@@ -1344,7 +1344,7 @@ class ModelSpec:
         supports_block = None
         if isinstance(doc, Mapping) and "supports" in doc:
             declared = doc.get("schema_version")
-            if declared in ("1.8", "1.9", "1.10", "1.11", "1.12"):
+            if declared in ("1.8", "1.9", "1.10", "1.11", "1.15"):
                 supports_block = doc["supports"]
                 doc = {key: value for key, value in doc.items() if key != "supports"}
             elif declared is not None:
@@ -1365,7 +1365,7 @@ class ModelSpec:
             kinds = (_STIFFENED,)
         elif version == "1.11":
             kinds = (_SOLID_BLOCK,)
-        elif version == "1.12":
+        elif version == "1.15":
             kinds = (_ZIGZAG,)
         kind = _choice(doc["problem_type"], "/problem_type", kinds, "unsupported_problem")
         units = _fields(doc["units"], "/units", _SI)
@@ -1605,17 +1605,17 @@ def canonical_solid_input_hash(model):
 
 
 def validate_laminated_plate_zz_model(doc):
-    """Validate a schema 1.12 zig-zag plate declaration without solving."""
-    return _validate_model(doc, ("1.12",))
+    """Validate a schema 1.15 zig-zag plate declaration without solving."""
+    return _validate_model(doc, ("1.15",))
 
 
 def canonical_laminated_plate_zz_input_hash(model):
-    """Return the SHA-256 for a validated schema 1.12 zig-zag declaration.
+    """Return the SHA-256 for a validated schema 1.15 zig-zag declaration.
 
     The projection excludes solving options: dense and sparse solves of one
     declaration share the hash.
     """
-    validated = _validate_model(model, ("1.12",))
+    validated = _validate_model(model, ("1.15",))
     payload = validated.to_dict()
     del payload["schema_version"]
     payload["projection"] = _ZIGZAG_PROJECTION

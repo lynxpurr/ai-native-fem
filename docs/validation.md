@@ -575,3 +575,53 @@ the MLP test-fold figure) and is recorded rather than hidden. Every
 surrogate number is a teacher-consistency figure under the same
 composite chain as above — no physical-accuracy claim is made. See the
 [surrogate guide](rom-surrogate.md).
+
+## Zig-zag laminated plates
+
+The `laminated_plate_zz` battery (schema 1.15, `tests/test_zigzag.py`)
+compares the element with a clean-room (x, z) elasticity strip — the y
+direction eliminated analytically (`sigma_y = 0` calibre), solved per
+layer with an exponential-matrix modal formulation whose own physical
+gates run inside the test (imposed face and interface conditions to
+rounding, central-difference equilibrium strictly inside each layer,
+Clapeyron closing with per-layer Gauss quadrature). Four cross-ply
+layups — [0/90/0] and [0/90/90/0] (the palindromic pair), [0/90/90]
+(non-palindromic) and [0/90] (two-layer minimum) — over a/h in {4, 10,
+20, 50, 100} at nx = 64 run through the internal entry with hand-built
+normalized inputs (the schema 1.8/1.9 fixture convention): SS strip
+ends (w = 0 on both x-end columns) plus the minimal in-plane mount, and
+consistent closed-form nodal loads of q(x) = q0 sin(pi x / a).
+
+The frozen thresholds (owner, 2026-12-21) bind the thick domain: tau
+profile shape L2 <= 12% at a/h = 4 for the palindromic pair (measured
+10.71/8.81%; the research modal-side margin was 9.79/7.44%), w_hat <= 5%
+across the grid for the pair (measured worst 3.52%) and recovered
+sigma_z <= 2% at a/h = 4 (measured 0.90/0.61%). The sigma_z recovery
+integrates the transverse shear divergence from the symmetric difference
+across the two element centres flanking the evaluation point — a
+within-element difference would lose the curvature term entirely
+(bilinear w gives d^2w/dx^2 = 0 inside one element). The public
+`anf.zigzag.recover_zz_field` carries the same scheme plus the
+`d(tau_yz)/dy` term a two-dimensional plate needs (an ny = 1 strip holds
+that term as exactly zero); its uniform-pressure closure lands within
+3.4% of -p on nx = 32 plates of both row parities (measured 2.1% at
+ny = 3, 3.4% at ny = 2, whose centre line sits on a row edge — the
+x-side evaluation takes the row-above edge values, the y-side difference
+straddles the line), and its tau_xz and recovered sigma_z profiles match
+the clean-room strip reference within the same frozen thresholds. The thin-end tau errors grow large (24% at a/h = 20, 479% at
+a/h = 100): the transverse shear is a small difference of two large terms
+and the bilinear w-interpolation slope error pollutes it — a documented
+family limitation, recorded per cell in the frozen table, not a gate.
+
+The frozen vector table records every battery cell at nx = 64 and is
+asserted at a relative 1e-6: the recovery chain amplifies rounding
+differences across BLAS builds (the solve diverges ~1e-11, the recovered
+sigma_z fields ~2e-8 across runners), so one machine's bitwise
+reproducibility is asserted by a deterministic double run instead. The
+remaining anchors: the element carries exactly six rigid modes (three
+membrane, the w translation and two rotations — `ux = k z, w = -k x` is
+exactly representable and shear-free in this kinematics), the
+Rayleigh-Ritz refinement chain (strain energy monotonically increasing
+and bounded by the reference energy), per-case Clapeyron against an
+independently rebuilt load vector, dense/sparse path agreement, and the
+schema failure codes of the family convention.

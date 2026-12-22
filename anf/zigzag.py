@@ -1,6 +1,6 @@
 """Zig-zag laminated plate: smooth cubic through-thickness plus free hats.
 
-Schema 1.12 ``laminated_plate_zz`` (design record D43): a 4-node quadrilateral
+Schema 1.15 ``laminated_plate_zz`` (design record D43): a 4-node quadrilateral
 plate whose in-plane displacements expand through the thickness as
 
     u_x(z) = u0 + u1 z + u2 z^2 + u3 z^3 + sum_m c_m H_m(z)
@@ -23,9 +23,9 @@ integrate the weak form exactly: 2x2 Gauss in-plane (bilinear products) and
 4-point Gauss per layer through the thickness (the basis products reach
 degree six).  The result carries per-ply surface stresses and transverse
 shear (constitutive recovery at the element centre); the transverse normal
-stress is NOT part of this contract — the accepted design assigns the
-equilibrium-integrated ``sigma_z`` to a separate field interface — and
-``verification_status`` stays ``solved_unverified``.
+stress is a separate equilibrium recovery, never a constitutive output:
+:func:`recover_zz_field` returns the :class:`ZZField` through-thickness
+profiles.  ``verification_status`` stays ``solved_unverified``.
 """
 
 from __future__ import annotations
@@ -54,7 +54,9 @@ from .verification import _json
 __all__ = [
     "ZigZagLayout",
     "PlateZigZagResult",
+    "ZZField",
     "solve_laminated_plate_zigzag",
+    "recover_zz_field",
     "transverse_shear_profile",
     "zigzag_element",
 ]
@@ -282,10 +284,11 @@ def zigzag_unit_load(width, height):
 def transverse_shear_profile(layout, displacement, laminate, x, z_values):
     """Field-axis ``tau_xz(x, z)`` of a solved layout on a ``z`` grid.
 
-    ``x`` is a field-axis coordinate; the element containing ``x`` on the
-    centre line ``y = ly / 2`` supplies the shape functions — this first
-    version evaluates the strip centre line (the battery calibre) and the
-    docstring states that restriction.  ``tau_xz`` is the constitutive
+    ``x`` is a field-axis coordinate; the element containing ``x`` in row
+    ``ny // 2`` supplies the shape functions, evaluated on the centre line
+    ``y = ly / 2`` — the centre of that row for an odd ``ny``, its bottom
+    edge for an even one (the field is row-discontinuous there; the value
+    is the row-above side).  ``tau_xz`` is the constitutive
     ``G_xz,k (d(u_x)/dz + d(w)/dx)`` with the field-axis x-z modulus of the
     layer containing ``z``.
     """
@@ -297,8 +300,15 @@ def transverse_shear_profile(layout, displacement, laminate, x, z_values):
     column = min(max(int(math.floor(x / width)), 0), layout.nx - 1)
     nodes = layout.element_nodes(column, row)
     xi = 2.0 * (x - (column + 0.5) * width) / width
-    shape = (1.0 + _SIGNS_X * xi) / 4.0
-    d_x = _SIGNS_X / (2.0 * width)
+    if layout.ny % 2:
+        # the centre line is the centre of row ny // 2
+        shape = (1.0 + _SIGNS_X * xi) / 4.0
+        d_x = _SIGNS_X / (2.0 * width)
+    else:
+        # the centre line is the bottom edge of row ny // 2: only the
+        # bottom-edge nodes carry weight (the top-edge shape is zero)
+        shape = np.where(_SIGNS_Y < 0.0, (1.0 + _SIGNS_X * xi) / 2.0, 0.0)
+        d_x = np.where(_SIGNS_Y < 0.0, _SIGNS_X / width, 0.0)
     levels = list(laminate.levels())
     field_gxz = [ply_transverse_shear(ply)[0, 0] for ply, _, _ in levels]
     values = np.empty(len(z_values))
@@ -317,6 +327,189 @@ def transverse_shear_profile(layout, displacement, laminate, x, z_values):
 
 
 @dataclass(frozen=True, slots=True)
+class ZZField:
+    """Through-thickness field profiles of one zig-zag solve.
+
+    ``tau_xz(z)`` is the constitutive field-axis transverse shear and
+    ``sigma_x(z)`` the constitutive in-plane stress of the layer containing
+    ``z``; ``sigma_z(z)`` is the equilibrium-recovered transverse normal
+    stress (integrated from the traction-free top face, never the
+    constitutive value).  ``levels`` carries the interface ``z`` values
+    bottom-to-top and ``ply_angles_deg`` the orientations of the layers
+    between them.
+    """
+
+    x: float
+    z_values: np.ndarray
+    levels: np.ndarray
+    ply_angles_deg: tuple
+    tau_xz: np.ndarray
+    sigma_x: np.ndarray
+    sigma_z: np.ndarray
+
+
+def _inplane_stress_profile(layout, displacement, laminate, x, z_values):
+    """Field-axis ``sigma_x(x, y = ly/2, z)`` of the layer containing ``z``.
+
+    Constitutive recovery on the strip centre line: the layer strains go
+    through that ply's rotated in-plane stiffness, exactly as the element
+    centre recovery of :func:`_element_centre_recovery` does at
+    ``xi = eta = 0``.
+    """
+    displacement = np.asarray(displacement, dtype=float)
+    per_node = layout.per_node
+    side = layout.side
+    row = layout.ny // 2
+    width = layout.lx / layout.nx
+    height = layout.ly / layout.ny
+    column = min(max(int(math.floor(x / width)), 0), layout.nx - 1)
+    nodes = layout.element_nodes(column, row)
+    xi = 2.0 * (x - (column + 0.5) * width) / width
+    if layout.ny % 2:
+        # the centre line is the centre of row ny // 2 (see
+        # transverse_shear_profile for the even-ny edge evaluation)
+        d_x = _SIGNS_X / (2.0 * width)
+    else:
+        d_x = np.where(_SIGNS_Y < 0.0, _SIGNS_X / width, 0.0)
+    d_y = _SIGNS_Y * (1.0 + _SIGNS_X * xi) / (2.0 * height)
+    qbars = [laminate.rotated(ply) for ply, _, _ in laminate.levels()]
+    values = np.empty(len(z_values))
+    for position, z in enumerate(z_values):
+        layer = layout.layer_of(z)
+        strain = np.zeros(3)
+        for node in range(4):
+            x_base = per_node * nodes[node]
+            y_base = x_base + side
+            x_slice = displacement[x_base:x_base + side]
+            y_slice = displacement[y_base:y_base + side]
+            ux_z = 0.0
+            uy_z = 0.0
+            for index in range(side):
+                value = layout.basis_value(index, layer, z)
+                ux_z += x_slice[index] * value
+                uy_z += y_slice[index] * value
+            strain[0] += d_x[node] * ux_z
+            strain[1] += d_y[node] * uy_z
+            strain[2] += d_y[node] * ux_z + d_x[node] * uy_z
+        values[position] = qbars[layer][0, :] @ strain
+    return values
+
+
+def _transverse_shear_y_profile(layout, displacement, laminate, x, row,
+                                z_values):
+    """Field-axis ``tau_yz(x, y = (row + 0.5) * height, z)`` of a solved layout.
+
+    The y-side twin of :func:`transverse_shear_profile`: the same
+    row-centre evaluation with the y-side DOFs and the field-axis y-z
+    modulus of the layer containing ``z``.
+    """
+    displacement = np.asarray(displacement, dtype=float)
+    per_node = layout.per_node
+    side = layout.side
+    width = layout.lx / layout.nx
+    height = layout.ly / layout.ny
+    column = min(max(int(math.floor(x / width)), 0), layout.nx - 1)
+    nodes = layout.element_nodes(column, row)
+    xi = 2.0 * (x - (column + 0.5) * width) / width
+    shape = (1.0 + _SIGNS_X * xi) / 4.0
+    d_y = _SIGNS_Y * (1.0 + _SIGNS_X * xi) / (2.0 * height)
+    field_gyz = [ply_transverse_shear(ply)[1, 1]
+                 for ply, _, _ in laminate.levels()]
+    values = np.empty(len(z_values))
+    for position, z in enumerate(z_values):
+        layer = layout.layer_of(z)
+        gamma = 0.0
+        for node in range(4):
+            y_base = per_node * nodes[node] + side
+            w_index = y_base + side
+            gamma += d_y[node] * displacement[w_index]
+            for index in range(side):
+                slope = layout.basis_slope(index, layer, z)
+                gamma += shape[node] * displacement[y_base + index] * slope
+        values[position] = field_gyz[layer] * gamma
+    return values
+
+
+def recover_zz_field(result, *, x, z_values=None):
+    """Recover the through-thickness field profiles of a solved zig-zag plate.
+
+    Returns a :class:`ZZField` evaluated at the field-axis coordinate ``x``
+    on the centre line ``y = ly / 2`` — the calibre and restriction of
+    :func:`transverse_shear_profile`, which this recovery builds on.
+    ``tau_xz(z)`` and ``sigma_x(z)`` are constitutive; ``sigma_z(z)`` is the
+    equilibrium recovery (the accepted design record cites the thin-limit
+    blow-up of the constitutive ``sigma_z``): it integrates the transverse
+    shear divergence from the traction-free top face,
+
+        ``sigma_z(z) = integral from z to z_top of
+        (d(tau_xz)/dx + d(tau_yz)/dy) dz'``
+
+    — both terms of the two-dimensional z-equilibrium.  ``d(tau_xz)/dx`` is
+    the symmetric difference across the two neighbouring element centres
+    ``x +- width/2`` of the centre row: a within-element difference would
+    lose the curvature term entirely (bilinear ``w`` has ``d^2 w/dx^2 = 0``
+    inside one element).  ``d(tau_yz)/dy`` is the same idea across the two
+    element rows straddling the centre line (an odd ``ny`` takes the rows
+    one above and below, spacing ``2 * height``; an even ``ny`` takes the
+    two adjacent rows, spacing ``height``); a one-element-wide strip
+    (``ny = 1``) has no second row and carries the term as exactly zero —
+    the y-invariant calibre the battery validates.  ``x`` must therefore be
+    an interior field coordinate, with ``x +- width/2`` inside ``[0, lx]``.
+    The pressure convention of the schema 1.15 envelope loads the opposite
+    (bottom) face along ``+e3``: the uniform-pressure closure check reads
+    ``sigma_z(z_bottom) ~ -p``.
+
+    ``z_values`` defaults to 201 uniform points across the thickness; any
+    one-dimensional grid of at least two points is accepted and integrated
+    segment-wise in the given order.
+    """
+    layout = result.mesh
+    laminate = result.laminate
+    if z_values is None:
+        z_values = np.linspace(-laminate.thickness / 2.0,
+                               laminate.thickness / 2.0, 201)
+    z_values = np.asarray(z_values, dtype=float)
+    if z_values.ndim != 1 or len(z_values) < 2:
+        raise ValueError(
+            "z_values must be a one-dimensional grid of at least two points")
+    tau_xz = transverse_shear_profile(layout, result.displacement, laminate,
+                                      x, z_values)
+    width = layout.lx / layout.nx
+    tau_plus = transverse_shear_profile(layout, result.displacement, laminate,
+                                        x + width / 2.0, z_values)
+    tau_minus = transverse_shear_profile(layout, result.displacement,
+                                         laminate, x - width / 2.0, z_values)
+    dtau = (tau_plus - tau_minus) / width
+    if layout.ny == 1:
+        # y-invariant strip calibre: the y-derivative term is exactly zero.
+        dtau_yz = np.zeros_like(dtau)
+    else:
+        if layout.ny % 2:
+            row_lo, row_hi = layout.ny // 2 - 1, layout.ny // 2 + 1
+        else:
+            row_lo, row_hi = layout.ny // 2 - 1, layout.ny // 2
+        height = layout.ly / layout.ny
+        y_lo = (row_lo + 0.5) * height
+        y_hi = (row_hi + 0.5) * height
+        tau_lo = _transverse_shear_y_profile(layout, result.displacement,
+                                            laminate, x, row_lo, z_values)
+        tau_hi = _transverse_shear_y_profile(layout, result.displacement,
+                                            laminate, x, row_hi, z_values)
+        dtau_yz = (tau_hi - tau_lo) / (y_hi - y_lo)
+    dtau = dtau + dtau_yz
+    segments = 0.5 * (dtau[1:] + dtau[:-1]) * np.diff(z_values)
+    # sigma_z(z_i) = integral from z_i to the top face: reverse cumulative sum.
+    sigma_z = np.concatenate((np.cumsum(segments[::-1])[::-1], [0.0]))
+    sigma_x = _inplane_stress_profile(layout, result.displacement, laminate,
+                                      x, z_values)
+    levels = np.linspace(-laminate.thickness / 2.0, laminate.thickness / 2.0,
+                         layout.ply_count + 1)
+    return ZZField(x=float(x), z_values=z_values, levels=levels,
+                   ply_angles_deg=tuple(ply.angle_deg for ply in laminate.plies),
+                   tau_xz=tau_xz, sigma_x=sigma_x, sigma_z=sigma_z)
+
+
+@dataclass(frozen=True, slots=True)
 class PlateZigZagResult:
     """In-memory result of a zig-zag laminated plate static analysis.
 
@@ -325,10 +518,10 @@ class PlateZigZagResult:
     recovery at the element centre) and
     ``element_ply_stresses_material_axes`` the same in each ply's material
     axes; ``element_ply_transverse_shear`` holds ``(tau_xz, tau_yz)`` per
-    ply surface.  The transverse normal stress is NOT part of this
-    contract: the accepted design assigns the equilibrium-integrated
-    ``sigma_z`` to a separate field interface, and ``verification_status``
-    stays ``solved_unverified``.
+    ply surface.  The transverse normal stress is not a constitutive
+    output: :func:`recover_zz_field` returns the equilibrium-recovered
+    :class:`ZZField` profiles of a solve.  ``verification_status`` stays
+    ``solved_unverified``.
     """
 
     mesh: ZigZagLayout
@@ -339,6 +532,7 @@ class PlateZigZagResult:
     element_ply_stresses_material_axes: np.ndarray
     element_ply_transverse_shear: np.ndarray
     ply_angles_deg: tuple
+    laminate: Laminate
     strain_energy: float
     relative_residual: float
     backward_error: float
@@ -394,9 +588,9 @@ def _element_centre_recovery(layout, displacement, laminate, nodes):
 
 
 def solve_laminated_plate_zigzag(model, *, sparse=None):
-    """Solve a schema 1.12 zig-zag laminated plate declaration.
+    """Solve a schema 1.15 zig-zag laminated plate declaration.
 
-    ``model`` is a validated declaration or a raw schema 1.12 document.  Pass
+    ``model`` is a validated declaration or a raw schema 1.15 document.  Pass
     a :class:`anf.backends.scipy.SparseSolve` as ``sparse`` to use the sparse
     direct path; no iterative solver is used.
     """
@@ -434,7 +628,7 @@ def _plain(value):
 
 
 def _normalized_hash(parameters, supports, loads):
-    """SHA-256 of normalized inputs under the schema 1.12 projection."""
+    """SHA-256 of normalized inputs under the schema 1.15 projection."""
     payload = {
         "problem_type": "laminated_plate_zz",
         "units": {"length": "m", "force": "N", "stress": "Pa"},
@@ -450,7 +644,7 @@ def _normalized_hash(parameters, supports, loads):
 def _solve_zigzag(parameters, supports, loads, *, sparse=None, input_hash=None):
     """Solve normalized zig-zag inputs; the public entry validates first.
 
-    Element-level fixtures that the schema 1.12 envelope rejects (a strip with
+    Element-level fixtures that the schema 1.15 envelope rejects (a strip with
     one element row, the sinusoidal cylindrical-bending battery loads) reach
     the solver through this entry with hand-built normalized inputs, exactly
     as the schema 1.8/1.9 fixtures do.
@@ -563,6 +757,7 @@ def _solve_zigzag(parameters, supports, loads, *, sparse=None, input_hash=None):
         element_ply_stresses_material_axes=element_stresses_material,
         element_ply_transverse_shear=element_transverse,
         ply_angles_deg=tuple(ply.angle_deg for ply in laminate.plies),
+        laminate=laminate,
         strain_energy=energy,
         relative_residual=residual,
         backward_error=backward,

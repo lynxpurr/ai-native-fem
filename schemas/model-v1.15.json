@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/lynxpurr/ai-native-fem/develop/schemas/model-v1.12.json",
-  "title": "ANF model declaration 1.12",
+  "$id": "https://raw.githubusercontent.com/lynxpurr/ai-native-fem/develop/schemas/model-v1.15.json",
+  "title": "ANF model declaration 1.15",
   "description": "Versioned SI inputs to the zig-zag laminated plate solver: a bottom-to-top stack of 2..8 constant-thickness cross-ply plies at exactly 0 or 90 degrees with one shared thickness, inline isotropic or orthotropic materials and per-ply transverse shear moduli, and the through-thickness expansion u = u0 + u1 z + u2 z^2 + u3 z^3 + sum c_m H_m(z) on one coplanar rectangle (w = w0, eps_z = 0, shear factor 1). The DOF names per node are [ux0..ux3, cx1..cx_{n-1}, uy0..uy3, cy1..cy_{n-1}, w]. Runtime validation also checks UTF-8 JSON byte limits, duplicate keys, finite floating-point representation, the 2400-DOF mesh cap, the 8-ply cap, the equal-thickness rule, the 0/90 angle rule and the support/prescribed overlap rule. A one-element-wide row (ny = 1) is the strip calibre of the cylindrical-bending battery and stays a legal declaration.",
   "type": "object",
   "additionalProperties": false,
@@ -16,7 +16,7 @@
   ],
   "properties": {
     "schema_version": {
-      "const": "1.12"
+      "const": "1.15"
     },
     "problem_type": {
       "const": "laminated_plate_zz"
@@ -89,7 +89,7 @@
               "type": "array",
               "minItems": 2,
               "maxItems": 8,
-              "description": "Bottom-to-top ply stack, mid-plane centred (z = 0 at the total-thickness midpoint); plies[0] is the bottom ply. Plies are cross-ply (angle exactly 0 or 90 degrees, never reduced) and share one thickness (a runtime rule of the schema 1.12 envelope).",
+              "description": "Bottom-to-top ply stack, mid-plane centred (z = 0 at the total-thickness midpoint); plies[0] is the bottom ply. Plies are cross-ply (angle exactly 0 or 90 degrees, never reduced) and share one thickness (a runtime rule of the schema 1.15 envelope).",
               "items": {
                 "type": "object",
                 "additionalProperties": false,
