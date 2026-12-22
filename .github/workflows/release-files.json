@@ -74,7 +74,8 @@
         "anf/viewer/report.html",
         "anf/viewer/report.js",
         "anf/viewer/transient.html",
-        "anf/viewer/transient.js"
+        "anf/viewer/transient.js",
+        "anf/zigzag.py"
     ],
     "licenses": [
         "LICENSE",
@@ -177,6 +178,7 @@
         "schemas/model-v1.1.json",
         "schemas/model-v1.10.json",
         "schemas/model-v1.11.json",
+        "schemas/model-v1.12.json",
         "schemas/model-v1.2.json",
         "schemas/model-v1.3.json",
         "schemas/model-v1.4.json",
@@ -224,6 +226,7 @@
         "tests/test_studies_reports.py",
         "tests/test_transient_view.py",
         "tests/test_verification.py",
-        "tests/test_viewer_contract.py"
+        "tests/test_viewer_contract.py",
+        "tests/test_zigzag.py"
     ]
 }
