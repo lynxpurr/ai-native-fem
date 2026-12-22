@@ -35,10 +35,11 @@ documented family limitation, not a gate — the thresholds bind the thick
 domain, exactly as frozen.
 
 The frozen vector table (SPEC C4) records every battery cell at nx = 64
-and is asserted against the measured literals at a relative 1e-8 — the
-dense solve and the reference pipeline accumulate rounding differences
-across BLAS builds (observed ~1e-10 relative), so one machine's bitwise
-reproducibility is asserted by the deterministic double run instead.
+and is asserted against the measured literals at a relative 1e-6 — the
+recovery chain amplifies rounding differences across BLAS builds (the
+solve diverges ~1e-11, the recovered-sigma_z fields reach ~2e-8 across
+runners), so one machine's bitwise reproducibility is asserted by the
+deterministic double run instead.
 The same conventions carry the remaining C4 anchors: dense and sparse paths agree,
 the refinement chain is Rayleigh-Ritz (the strain energy rises monotonically
 toward the reference energy from below, 0 violations), and every battery
@@ -578,18 +579,20 @@ def test_battery_frozen_vectors_and_double_run(battery):
     """The frozen table of all twenty cells at nx = 64.
 
     The literals are this battery's measured values; the comparison runs
-    at a relative 1e-8 because the dense solve and the reference pipeline
-    accumulate rounding differences across BLAS builds (the observed
-    cross-runner divergence is ~1e-10 relative).  Bitwise reproducibility
-    on one machine is asserted separately by the deterministic double
-    run; the table includes the non-palindromic [0/90/90] and two-layer
-    [0/90] cells (SPEC C5 membership) with their measured thin-end
-    values (the documented family limitation above).
+    at a relative 1e-6 because the recovery chain amplifies rounding
+    differences across BLAS builds — the observed cross-runner divergence
+    of the recovered-sigma_z fields reaches ~2e-8 relative (the solve
+    itself diverges ~1e-11).  Six pinned significant digits sit far below
+    any meaningful change, the thresholds carry the acceptance semantics,
+    and one machine's bitwise reproducibility is asserted separately by
+    the deterministic double run.  The table includes the non-palindromic
+    [0/90/90] and two-layer [0/90] cells (SPEC C5 membership) with their
+    measured thin-end values (the documented family limitation above).
     """
     assert set(battery) == set(FROZEN)
     for case, expected in FROZEN.items():
         for got, want in zip(battery[case], expected):
-            assert got == pytest.approx(want, rel=1e-8)
+            assert got == pytest.approx(want, rel=1e-6)
 
 
 def test_battery_is_deterministic_double_run():
