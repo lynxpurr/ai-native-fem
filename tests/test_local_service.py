@@ -946,7 +946,11 @@ def test_the_installed_command_starts_serves_and_stops(tmp_path):
             request = urllib.request.Request(
                 address + path, method=method, data=None if data is None else json.dumps(data).encode(),
                 headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
-            with urllib.request.urlopen(request, timeout=10) as response:
+            # 30 s, not 10: a Windows CI leg can transiently stall a response
+            # thread past 10 s (D42 section 4 — the installed-command poll,
+            # three logged occurrences, retries green); the budget rides the
+            # watchdog, not the per-request timeout.
+            with urllib.request.urlopen(request, timeout=30) as response:
                 return response.status, response.headers.get("Location"), json.loads(response.read())
 
         assert fetch("GET", "/api/v1/capabilities")[2]["concurrency"] == 1
