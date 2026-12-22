@@ -345,3 +345,32 @@ Digital to better than `3e-5` relative. The committee finite-element target
 columns (which carry their own reference discretization) are not registered;
 see the [benchmark guide](benchmarks.md) and the
 [validation record](validation.md).
+
+## Zig-zag laminated plates
+
+`anf.zigzag.solve_laminated_plate_zigzag` (schema 1.15
+`laminated_plate_zz`, design record D43) expands the in-plane displacements
+through the thickness as the smooth global cubic plus free piecewise-affine
+hats of the interior interfaces —
+`u_x(z) = ux0 + ux1 z + ux2 z^2 + ux3 z^3 + sum_m cx_m H_m(z)`, the same form
+for `u_y(z)`, and `w = w0` (the plate calibre: `eps_z = 0`,
+transverse-shear factor 1). Each node carries
+`[ux0..ux3, cx1..cx_{n-1}, uy0..uy3, cy1..cy_{n-1}, w]` — `2n + 7` DOFs
+(13 for the three-ply stack); the hats make the interface kinks free node
+DOFs, so every basis is C0 across the interfaces by construction. Plies are
+cross-ply at exactly 0 or 90 degrees with one shared thickness (2..8 plies);
+element matrices integrate the weak form exactly — 2x2 Gauss in-plane and
+4-point Gauss per layer — with the per-ply rotated in-plane stiffness and
+the field-axis transverse-shear block of
+`anf.laminates.ply_transverse_shear`. The mesh is one coplanar rectangle
+(`nx >= 2`, `ny >= 1`, a 2400-DOF cap; a one-element-wide row is the strip
+calibre of the cylindrical-bending battery). The result carries per-ply
+surface stresses and transverse shear (constitutive recovery at the
+element centre). The transverse normal stress is a separate equilibrium
+recovery, never a constitutive output: `anf.zigzag.recover_zz_field`
+returns the `ZZField` through-thickness profiles — `tau_xz(z)` and
+`sigma_x(z)` constitutive on the centre line, `sigma_z(z)` the equilibrium
+recovery integrated from the traction-free top face, whose closure on the
+loaded bottom face carries the applied pressure. See the
+[model format](model-format.md) and the
+[validation record](validation.md).

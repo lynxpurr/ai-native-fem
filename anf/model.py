@@ -50,6 +50,10 @@ _SOLID_DOF_NAMES = ("ux", "uy", "uz")
 _SOLID_FACES = ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max")
 _SOLID_DOF_LIMIT = 1800
 _SOLID_PROJECTION = "anf.solid_block.v1"
+_ZIGZAG = "laminated_plate_zz"
+_ZIGZAG_PLY_CAP = 8
+_ZIGZAG_DOF_LIMIT = 2400
+_ZIGZAG_PROJECTION = "anf.laminated_plate_zz.v1"
 
 
 class ModelValidationError(ValueError):
@@ -884,6 +888,166 @@ def _solid_block(parameters, supports, loads):
     return parameters, loads, supports
 
 
+def _zigzag_dof_names(ply_count):
+    """Per-node DOF names of the zig-zag layout (shared with anf.zigzag)."""
+    names = [f"ux{a}" for a in range(4)]
+    names += [f"cx{m}" for m in range(1, ply_count)]
+    names += [f"uy{a}" for a in range(4)]
+    names += [f"cy{m}" for m in range(1, ply_count)]
+    names.append("w")
+    return tuple(names)
+
+
+def _zigzag_pattern_fixed(nx, ny, bending, mount, ply_count):
+    """Node and DOF names fixed by the zig-zag support pattern.
+
+    ``hard_simply_supported`` fixes ``w`` on the boundary; ``clamped`` adds
+    every x-side DOF on the x-edges and every y-side DOF on the y-edges (the
+    full clamp of the through-thickness expansion).  ``minimal`` removes the
+    in-plane rigid modes through the membrane DOFs; ``edge_fixed`` fixes the
+    membrane DOFs of every boundary node.
+    """
+    names = _zigzag_dof_names(ply_count)
+    side = ply_count + 3
+    fixed = set()
+    width = nx + 1
+    for j in range(ny + 1):
+        for i in range(nx + 1):
+            node = j * width + i
+            on_x, on_y = i in (0, nx), j in (0, ny)
+            if not (on_x or on_y):
+                continue
+            if bending == "clamped":
+                if on_x:
+                    fixed.update((node, name) for name in names[:side])
+                if on_y:
+                    fixed.update((node, name) for name in names[side:2 * side])
+            fixed.add((node, "w"))
+    if mount == "minimal":
+        fixed.update({(0, "ux0"), (0, "uy0"), (nx, "uy0")})
+    elif mount == "edge_fixed":
+        for j in range(ny + 1):
+            for i in range(nx + 1):
+                if i in (0, nx) or j in (0, ny):
+                    node = j * width + i
+                    fixed.update({(node, "ux0"), (node, "uy0")})
+    return fixed
+
+
+def _zigzag_material(value, path):
+    """Validate the schema 1.15 material block: 0/90 cross-ply, equal plies.
+
+    Reuses the 1.9 laminate normalization and adds the zig-zag restrictions:
+    plies at exactly 0 or 90 degrees (``invalid_angle``), a ply count of
+    2..8 (``layer_count``) and one shared thickness (``invalid_value``).
+    """
+    material = _laminated_material(value, path)
+    plies = material["plies"]
+    if not 2 <= len(plies) <= _ZIGZAG_PLY_CAP:
+        raise ModelValidationError(_pointer(path, "plies"), "layer_count",
+                                   f"zig-zag plates hold 2..{_ZIGZAG_PLY_CAP} plies")
+    for index, ply in enumerate(plies):
+        ply_path = _pointer(_pointer(path, "plies"), index)
+        if ply["angle_deg"] not in (0.0, 90.0):
+            raise ModelValidationError(_pointer(ply_path, "angle_deg"),
+                                       "invalid_angle",
+                                       "zig-zag plates take 0 or 90 degree plies")
+    if len({ply["thickness"] for ply in plies}) > 1:
+        raise ModelValidationError(_pointer(path, "plies"), "invalid_value",
+                                   "zig-zag plies must share one thickness")
+    return material
+
+
+def _zigzag_supports_loads(supports, loads, nodes, ply_count, nx, ny):
+    """Normalize the schema 1.15 supports and loads blocks."""
+    supports = _fields(supports, "/supports", ("bending",),
+                       {"inplane_mount": "minimal", "prescribed": {}})
+    bending = _choice(supports["bending"], "/supports/bending", _FLAT_BENDING,
+                      "unsupported_support")
+    mount = _choice(supports["inplane_mount"], "/supports/inplane_mount",
+                    _FLAT_MOUNT, "unsupported_constraint")
+    names = _zigzag_dof_names(ply_count)
+    pattern = _zigzag_pattern_fixed(nx, ny, bending, mount, ply_count)
+    prescribed = supports["prescribed"]
+    if not isinstance(prescribed, Mapping):
+        raise ModelValidationError("/supports/prescribed", "invalid_type",
+                                   "expected an object")
+    normalized = {}
+    for key, row in prescribed.items():
+        node_path = _pointer("/supports/prescribed", key)
+        node = _flat_field_node(key, node_path, nodes)
+        if not isinstance(row, Mapping):
+            raise ModelValidationError(node_path, "invalid_type",
+                                       "expected an object")
+        for name, value in row.items():
+            path = _pointer(node_path, name)
+            if name not in names:
+                raise ModelValidationError(path, "unsupported_constraint",
+                                           f"unknown component {name!r}")
+            if (node, name) in pattern:
+                raise ModelValidationError(
+                    path, "invalid_value",
+                    "DOF is already fixed by the support pattern")
+            normalized.setdefault(key, {})[name] = _number(value, path)
+    supports = {"bending": bending, "inplane_mount": mount,
+                "prescribed": normalized}
+
+    loads = _fields(loads, "/loads", (), {"nodal": {}, "pressure": 0.0})
+    nodal = loads["nodal"]
+    if not isinstance(nodal, Mapping):
+        raise ModelValidationError("/loads/nodal", "invalid_type",
+                                   "expected an object")
+    forces = {}
+    for key, row in nodal.items():
+        path = _pointer("/loads/nodal", key)
+        _flat_field_node(key, path, nodes)
+        row = _fields(row, path, ("force",))
+        forces[key] = _vector3(row["force"], _pointer(path, "force"))
+    loads = {"nodal": forces,
+             "pressure": _number(loads["pressure"], "/loads/pressure")}
+    return supports, loads
+
+
+def _zigzag(parameters, supports, loads):
+    """Validate a schema 1.15 zig-zag laminated plate declaration.
+
+    ``nx >= 2`` and ``ny >= 1``: a one-element-wide row is the strip calibre
+    of the cylindrical-bending battery and stays a legal declaration.  The
+    mesh is limited to 2400 DOFs (``2n + 7`` DOFs per node).
+    """
+    parameters = _fields(parameters, "/model",
+                         ("lx", "ly", "nx", "ny", "material"),
+                         {"orientation": None})
+    for name in ("lx", "ly"):
+        parameters[name] = _positive(parameters[name], f"/model/{name}")
+    parameters["nx"] = _count(parameters["nx"], "/model/nx", 2,
+                              _FLAT_NODE_LIMIT - 1)
+    parameters["ny"] = _count(parameters["ny"], "/model/ny", 1,
+                              _FLAT_NODE_LIMIT - 1)
+    parameters["material"] = _zigzag_material(parameters["material"],
+                                               "/model/material")
+    ply_count = len(parameters["material"]["plies"])
+    per_node = 2 * ply_count + 7
+    nodes = (parameters["nx"] + 1) * (parameters["ny"] + 1)
+    if per_node * nodes > _ZIGZAG_DOF_LIMIT:
+        raise ModelValidationError("/model", "size_limit",
+                                   "zig-zag plate meshes are limited to "
+                                   f"{_ZIGZAG_DOF_LIMIT} DOFs")
+    parameters["thickness"] = sum(ply["thickness"]
+                                   for ply in parameters["material"]["plies"])
+    if parameters["orientation"] is not None:
+        parameters["orientation"] = _flat_field_orientation(
+            parameters["orientation"], "/model/orientation")
+        if parameters["orientation"]["e3"][2] < 0.0:
+            raise ModelValidationError(
+                "/model/orientation/e2", "invalid_value",
+                "orientation must be right-handed: plies stack bottom-to-top "
+                "along e3 = e1 x e2 and a left-handed basis is rejected")
+    supports, loads = _zigzag_supports_loads(
+        supports, loads, nodes, ply_count, parameters["nx"], parameters["ny"])
+    return parameters, loads, supports
+
+
 def _frame3d_section(value, path):
     row = _fields(value, path, ("area", "iy", "iz", "j", "ip"))
     return {name: _positive(row[name], _pointer(path, name))
@@ -1180,7 +1344,7 @@ class ModelSpec:
         supports_block = None
         if isinstance(doc, Mapping) and "supports" in doc:
             declared = doc.get("schema_version")
-            if declared in ("1.8", "1.9", "1.10", "1.11"):
+            if declared in ("1.8", "1.9", "1.10", "1.11", "1.15"):
                 supports_block = doc["supports"]
                 doc = {key: value for key, value in doc.items() if key != "supports"}
             elif declared is not None:
@@ -1201,6 +1365,8 @@ class ModelSpec:
             kinds = (_STIFFENED,)
         elif version == "1.11":
             kinds = (_SOLID_BLOCK,)
+        elif version == "1.15":
+            kinds = (_ZIGZAG,)
         kind = _choice(doc["problem_type"], "/problem_type", kinds, "unsupported_problem")
         units = _fields(doc["units"], "/units", _SI)
         for name, expected in _SI.items():
@@ -1240,6 +1406,10 @@ class ModelSpec:
             if supports_block is None:
                 raise ModelValidationError("/supports", "missing_field", "field is required")
             model, loads, supports = _solid_block(doc["model"], supports_block, doc["loads"])
+        elif kind == _ZIGZAG:
+            if supports_block is None:
+                raise ModelValidationError("/supports", "missing_field", "field is required")
+            model, loads, supports = _zigzag(doc["model"], supports_block, doc["loads"])
         elif kind == _SPATIAL:
             model, loads, mesh = _frame3d(doc["model"], doc["loads"])
         elif kind == _STRUCTURE:
@@ -1431,4 +1601,22 @@ def canonical_solid_input_hash(model):
     payload = validated.to_dict()
     del payload["schema_version"]
     payload["projection"] = _SOLID_PROJECTION
+    return sha256(_json(payload).encode("utf-8")).hexdigest()
+
+
+def validate_laminated_plate_zz_model(doc):
+    """Validate a schema 1.15 zig-zag plate declaration without solving."""
+    return _validate_model(doc, ("1.15",))
+
+
+def canonical_laminated_plate_zz_input_hash(model):
+    """Return the SHA-256 for a validated schema 1.15 zig-zag declaration.
+
+    The projection excludes solving options: dense and sparse solves of one
+    declaration share the hash.
+    """
+    validated = _validate_model(model, ("1.15",))
+    payload = validated.to_dict()
+    del payload["schema_version"]
+    payload["projection"] = _ZIGZAG_PROJECTION
     return sha256(_json(payload).encode("utf-8")).hexdigest()

@@ -348,6 +348,26 @@ overflow). Predictions are versioned `pod-prediction-v1`, always carry
 `is_estimate: true` and never impersonate verified solutions; weights
 and bases are never distributed — everything fits on site, numpy only.
 
+## Zig-zag laminated plates in 0.2.0
+
+Schema 1.15 opens the post-0.1.0 surface with one coplanar rectangular
+zig-zag laminated plate: the in-plane displacements expand through the
+thickness as the smooth global cubic plus free piecewise-affine hats of
+the interior interfaces (2..8 equal-thickness cross-ply plies at exactly
+0 or 90 degrees, `2n + 7` DOFs per node, a 2400-DOF cap, `ny = 1` the
+strip calibre of the cylindrical-bending battery). The frozen battery
+binds the thick domain — tau profile shape L2 <= 12% at a/h = 4 for the
+palindromic pair (measured 10.71/8.81%), w_hat <= 5% (worst 3.52%) and
+recovered sigma_z <= 2% (0.90/0.61%) — while the thin-end tau
+degradation (479% at a/h = 100) is a documented family limitation,
+recorded per cell, not a gate. The transverse normal stress is an
+equilibrium recovery (integrated from the traction-free top face,
+closed on the loaded bottom face by the applied pressure), never a
+constitutive output: the constitutive value blows up in the thin limit.
+The module ships an in-memory result with no artifact, CLI or MCP
+surface; see [Zig-zag laminated
+plates](methods.md#zig-zag-laminated-plates).
+
 ## Plate research
 
 The rectangular MITC4 implementation covers hard simply supported edges under
