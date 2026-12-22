@@ -1,0 +1,785 @@
+"""ANF-031 PR B: the zig-zag element, schema 1.12 and the strip battery.
+
+The reference is a clean-room derivation (design record D43-7; the private
+research line's solver-defect lesson is a stated input, not reused code):
+the two-dimensional (x, z) elasticity strip with the y direction eliminated
+analytically (sigma_y = 0 caliber) — the same one-dimensional problem a
+one-element-wide, v-free strip of the zig-zag element converges to.  The
+per-layer exponential-matrix modal solution carries its own physical gates
+(SPEC C3): the imposed face and interface conditions hold to rounding, the
+central-difference equilibrium residual stays far below 1e-6 at the thick
+end (at a/h = 100 the amplitudes reach ~1e5, so the same difference check
+sits on its roundoff floor near 1e-4), and the Clapeyron identity closes
+with positive external work.
+
+The battery (SPEC C5) spans the four cross-ply layups [0/90/0] and
+[0/90/90/0] (the palindromic pair), [0/90/90] (non-palindromic) and [0/90]
+(two-layer minimum) over a/h in {4, 10, 20, 50, 100} at nx = 64, through
+the internal entry with hand-built normalized inputs (the schema 1.8/1.9
+fixture convention): the strip ends fix w on both x-end columns plus the
+minimal in-plane mount, and the loads are the consistent nodal w-loads of
+q(x) = q0 sin(pi x / a) in closed form.
+
+The frozen thresholds (owner, 2026-12-21) bind the thick domain (SPEC
+C1/C2): tau profile shape L2 <= 12% at a/h = 4 for the palindromic pair
+(measured 10.71/8.81%; the research modal-side margin was 9.79/7.44%),
+w_hat <= 5% for the palindromic pair across the grid (measured worst
+3.52%), and the recovered sigma_z <= 2% at a/h = 4 (measured 0.90/0.61%).
+The sigma_z recovery integrates dtau/dx from the central difference across
+the two element centres flanking x = a/2 — a within-element difference
+would lose the curvature term (bilinear w gives d^2w/dx^2 = 0 inside one
+element).  The thin-end tau errors grow large (24% at a/h = 20, 479% at
+a/h = 100): the transverse shear is a small difference of two large terms
+and the bilinear w-interpolation slope error pollutes it.  That is a
+documented family limitation, not a gate — the thresholds bind the thick
+domain, exactly as frozen.
+
+The frozen vector table (SPEC C4) records every battery cell at nx = 64
+and is asserted by tuple equality on every run (same machine, same wheel
+set, deterministic dense solve — the repo's anchor convention).  The same
+conventions carry the remaining C4 anchors: dense and sparse paths agree,
+the refinement chain is Rayleigh-Ritz (the strain energy rises monotonically
+toward the reference energy from below, 0 violations), and every battery
+case closes Clapeyron against an independently rebuilt load vector.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+from scipy.linalg import expm
+
+from anf.laminates import _laminate_from
+from anf.model import (
+    ModelValidationError,
+    canonical_laminated_plate_zz_input_hash,
+    validate_laminated_plate_zz_model
+)
+from anf.structures import StructureSolveError
+from anf.zigzag import (
+    PlateZigZagResult,
+    ZigZagLayout,
+    _solve_zigzag,
+    solve_laminated_plate_zigzag,
+    transverse_shear_profile,
+    zigzag_element
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# --- the clean-room material: the classic benchmark constants (E2 = 1) ------
+E1, E2, E3 = 25.0, 1.0, 1.0
+G12, G13, G23 = 0.5, 0.5, 0.2
+NU12, NU13, NU23 = 0.25, 0.25, 0.25
+Q0 = 1.0
+H = 1.0
+STRIP_LY = 1.0
+Z_GRID = np.linspace(-0.5, 0.5, 401)
+BATTERY_NX = 64
+
+LAYUPS = {"010": (0.0, 90.0), "0100": (0.0, 90.0, 0.0),
+          "01090": (0.0, 90.0, 90.0), "010900": (0.0, 90.0, 90.0, 0.0)}
+AOH = (4.0, 10.0, 20.0, 50.0, 100.0)
+PALINDROMIC = ("0100", "010900")
+
+
+def _ortho_c():
+    """3D orthotropic stiffness in material axes (1, 2, 3), textbook form."""
+    nu21 = NU12 * E2 / E1
+    nu31 = NU13 * E3 / E1
+    nu32 = NU23 * E3 / E2
+    delta = (1.0 - NU12 * nu21 - NU23 * nu32 - nu31 * NU13
+             - 2.0 * nu21 * nu32 * NU13)
+    c = np.zeros((6, 6))
+    c[0, 0] = E1 * (1.0 - NU23 * nu32) / delta
+    c[0, 1] = E1 * (nu21 + nu31 * NU23) / delta
+    c[0, 2] = E1 * (nu31 + nu21 * nu32) / delta
+    c[1, 1] = E2 * (1.0 - NU13 * nu31) / delta
+    c[1, 2] = E2 * (nu32 - NU12 * nu31) / delta
+    c[2, 2] = E3 * (1.0 - NU12 * nu21) / delta
+    c[3, 3] = G23
+    c[4, 4] = G13
+    c[5, 5] = G12
+    return 0.5 * (c + c.T)
+
+
+def _strip_constants(angle):
+    """Per-layer (Cxx, Czz, Cxz, Gxz) of the y-eliminated strip caliber."""
+    c = _ortho_c()
+    if angle == 0.0:            # material axes: 1 -> x, 2 -> y, 3 -> z
+        cxx, cxy, cxz = c[0, 0], c[0, 1], c[0, 2]
+        cyy, czy, czz, g = c[1, 1], c[2, 1], c[2, 2], c[4, 4]
+    else:                       # material axes: 1 -> y, 2 -> x, 3 -> z
+        cxx, cxy, cxz = c[1, 1], c[1, 0], c[1, 2]
+        cyy, czy, czz, g = c[0, 0], c[2, 0], c[2, 2], c[3, 3]
+    # eliminate sigma_y on (x, z): C~ij = Cij - Ciy Cyj / Cyy
+    return (cxx - cxy ** 2 / cyy, czz - czy ** 2 / cyy,
+            cxz - cxy * czy / cyy, g)
+
+
+class _StripReference:
+    """Clean-room (x, z) strip: per-layer exponential-matrix modal solution.
+
+    u = U(z) cos(lam x), w = W(z) sin(lam x); the loaded face z = -h/2 takes
+    tau = 0 and the sigma_z amplitude -q0 (the traction pushes +z), the top
+    face is traction-free, and interfaces carry displacement and traction
+    continuity.  Physical gates: the imposed-condition residual, a
+    central-difference equilibrium residual strictly inside each layer, and
+    a positive Clapeyron closure integrated per layer with Gauss quadrature.
+    """
+
+    def __init__(self, angles, a, h, q0=Q0):
+        self.a, self.h, self.q0 = a, h, q0
+        self.lam = math.pi / a
+        self.n = len(angles)
+        self.levels = np.linspace(-h / 2.0, h / 2.0, self.n + 1)
+        self.constants = [_strip_constants(angle) for angle in angles]
+        n, nunk = self.n, 4 * self.n
+        matrix = np.zeros((nunk, nunk))
+        rhs = np.zeros(nunk)
+        row = 0
+
+        def flux_row(k, state):
+            """(tau, sigma_z) amplitudes of a 4 x nunk state block."""
+            _, czz, cxz, g = self._block(k)
+            u, w, du, dw = state
+            return (g * (du + self.lam * w),
+                    -self.lam * cxz * u + czz * dw)
+
+        def block_rows(k):
+            base = np.zeros((4, nunk))
+            base[:, 4 * k:4 * k + 4] = np.eye(4)
+            return base
+
+        propagator = [expm(self._a(k) * (self.levels[k + 1] - self.levels[k]))
+                      for k in range(n)]
+        # loaded face z = -h/2
+        tau, sig = flux_row(0, block_rows(0))
+        matrix[row] = tau
+        row += 1
+        matrix[row] = sig
+        rhs[row] = -q0
+        row += 1
+        # interfaces: u and w continuous; tau and sigma_z continuous
+        for k in range(n - 1):
+            top = propagator[k] @ block_rows(k)
+            nxt = block_rows(k + 1)
+            matrix[row] = top[0] - nxt[0]
+            row += 1
+            matrix[row] = top[1] - nxt[1]
+            row += 1
+            tau_k, sig_k = flux_row(k, top)
+            tau_n, sig_n = flux_row(k + 1, nxt)
+            matrix[row] = tau_k - tau_n
+            row += 1
+            matrix[row] = sig_k - sig_n
+            row += 1
+        # free face z = +h/2
+        tau, sig = flux_row(n - 1, propagator[n - 1] @ block_rows(n - 1))
+        matrix[row] = tau
+        row += 1
+        matrix[row] = sig
+        row += 1
+        assert row == nunk
+        self.coefficients = np.linalg.solve(matrix, rhs)
+        self._matrix = matrix
+        self._rhs = rhs
+
+    def _block(self, k):
+        cxx, czz, cxz, g = self.constants[k]
+        return cxx, czz, cxz, g
+
+    def _a(self, k):
+        """d/dz (U, W, U', W')^T = A y with the physical equilibrium rows."""
+        cxx, czz, cxz, g = self._block(k)
+        matrix = np.zeros((4, 4))
+        matrix[0, 2] = 1.0
+        matrix[1, 3] = 1.0
+        matrix[2, 0] = self.lam ** 2 * cxx / g
+        matrix[2, 3] = -self.lam * (cxz + g) / g
+        matrix[3, 1] = self.lam ** 2 * g / czz
+        matrix[3, 2] = self.lam * (cxz + g) / czz
+        return matrix
+
+    def modal(self, z):
+        """(k, (U, W, U', W')) of the layer containing z, from its bottom."""
+        step = self.h / self.n
+        k = min(max(int(math.floor((z + self.h / 2.0) / step)), 0), self.n - 1)
+        y = (expm(self._a(k) * (z - self.levels[k]))
+             @ self.coefficients[4 * k:4 * k + 4])
+        return k, tuple(float(v) for v in y)
+
+    def fields(self, x, z):
+        """Physical fields u, w, sigma_x, sigma_z, tau_xz at one (x, z)."""
+        k, (u, w, du, dw) = self.modal(z)
+        cxx, czz, cxz, g = self._block(k)
+        lam = self.lam
+        return dict(
+            u=u * math.cos(lam * x),
+            w=w * math.sin(lam * x),
+            sigma_x=(-lam * cxx * u + cxz * dw) * math.sin(lam * x),
+            sigma_z=(-lam * cxz * u + czz * dw) * math.sin(lam * x),
+            tau_xz=g * (du + lam * w) * math.cos(lam * x),
+        )
+
+    def system_residual(self):
+        """Max |A c - b| of the imposed face and interface conditions."""
+        return float(np.abs(self._matrix @ self.coefficients - self._rhs).max())
+
+    def equilibrium_residual(self):
+        """Worst normalized central-difference equilibrium residual.
+
+        Strictly inside each layer (the flux derivatives jump at the
+        interfaces), the amplitudes satisfy tau' + lam sigma_x = 0 and
+        sigma_z' - lam tau = 0.
+        """
+        worst = 0.0
+        step = self.h / self.n
+        for k in range(self.n):
+            lower = self.levels[k]
+            for fraction in (0.3, 0.5, 0.7):
+                z = lower + step * fraction
+                dz = 1.0e-6 * self.h
+                _, (up0, wp0, dup0, dwp0) = self.modal(z)
+
+                def flux_pair(zz):
+                    kk, (u, w, du, dw) = self.modal(zz)
+                    return (self._block(kk)[3] * (du + self.lam * w),
+                            -self.lam * self._block(kk)[2] * u
+                            + self._block(kk)[1] * dw)
+
+                tau_p, sig_p = flux_pair(z + dz)
+                tau_m, sig_m = flux_pair(z - dz)
+                dtau = (tau_p - tau_m) / (2.0 * dz)
+                dsig = (sig_p - sig_m) / (2.0 * dz)
+                cxx, czz, cxz, g = self._block(k)
+                sigma_x = -self.lam * cxx * up0 + cxz * dwp0
+                tau = g * (dup0 + self.lam * wp0)
+                worst = max(
+                    worst,
+                    abs(dtau + self.lam * sigma_x) / abs(self.lam * sigma_x),
+                    abs(dsig - self.lam * tau) / abs(self.lam * tau))
+        return worst
+
+    def clapeyron(self):
+        """(external work, 2 U, |2U - work| / work) of the modal solution."""
+        nodes, weights = np.polynomial.legendre.leggauss(512)
+        total = 0.0
+        for k in range(self.n):
+            lower, upper = self.levels[k], self.levels[k + 1]
+            centre, span = (lower + upper) / 2.0, (upper - lower) / 2.0
+            cxx, czz, cxz, g = self._block(k)
+            lam = self.lam
+            for zeta, weight in zip(nodes, weights):
+                _, (u, w, du, dw) = self.modal(centre + span * zeta)
+                sigma_x = -lam * cxx * u + cxz * dw
+                sigma_z = -lam * cxz * u + czz * dw
+                tau = g * (du + lam * w)
+                total += weight * span * (sigma_x * (-lam * u) + sigma_z * dw
+                                          + tau * (du + lam * w))
+        energy = self.a / 4.0 * total
+        face_w = self.modal(-self.h / 2.0)[1][1]
+        work = self.q0 * face_w * self.a / 2.0
+        return work, 2.0 * energy, abs(2.0 * energy - work) / abs(work)
+
+
+# --- the battery fixtures (hand-built normalized inputs) -------------------
+
+def _battery_material(angles):
+    """Normalized laminate material: equal plies, benchmark constants."""
+    ply_t = H / len(angles)
+
+    def ply(angle):
+        return {"angle_deg": angle, "thickness": ply_t,
+                "material": {"kind": "orthotropic",
+                              "young_modulus_1": E1, "young_modulus_2": E2,
+                              "poisson_ratio_12": NU12,
+                              "shear_modulus_12": G12},
+                "transverse_shear_13": G13, "transverse_shear_23": G23}
+    return {"kind": "laminate", "plies": [ply(angle) for angle in angles]}
+
+
+def _strip_supports(nx):
+    """SS strip ends (w = 0 on both x-end columns) + the minimal in-plane mount."""
+    return {"bending": None, "inplane_mount": "prescribed_only",
+            "prescribed": {
+                "0": {"ux0": 0.0, "uy0": 0.0, "w": 0.0},
+                str(nx): {"uy0": 0.0, "w": 0.0},
+                str(nx + 1): {"w": 0.0},
+                str(2 * nx + 1): {"w": 0.0},
+            }}
+
+
+def _sin_loads(nx, a, ly=STRIP_LY, q0=Q0):
+    """Consistent nodal w-loads of q(x) = q0 sin(pi x / a) on an ny = 1 strip."""
+    lam = math.pi / a
+    width = a / nx
+    forces = np.zeros(2 * (nx + 1))
+
+    def element_integrals(x0, x1):
+        total = (math.cos(lam * x0) - math.cos(lam * x1)) / lam
+        x_sin = ((math.sin(lam * x1) - math.sin(lam * x0)) / lam ** 2
+                 - (x1 * math.cos(lam * x1) - x0 * math.cos(lam * x0)) / lam)
+        return (x1 * total - x_sin) / width, (x_sin - x0 * total) / width
+
+    scale = q0 * ly / 2.0
+    for element in range(nx):
+        x0, x1 = element * width, (element + 1) * width
+        left, right = element_integrals(x0, x1)
+        forces[element] += scale * left
+        forces[element + 1] += scale * right
+        forces[(nx + 1) + element] += scale * left
+        forces[(nx + 1) + element + 1] += scale * right
+    assert abs(forces.sum() - q0 * ly * 2.0 * a / math.pi) <= 1e-9 * q0 * ly * a
+    return {"nodal": {str(node): [0.0, 0.0, float(forces[node])]
+                      for node in range(2 * (nx + 1)) if forces[node] != 0.0},
+            "pressure": 0.0}
+
+
+def _battery_case(angles, aoh, nx, q0=Q0):
+    """Solve one battery cell through the internal entry plus its reference."""
+    a = aoh * H
+    parameters = {"lx": a, "ly": STRIP_LY, "nx": nx, "ny": 1,
+                  "material": _battery_material(angles), "orientation": None}
+    result = _solve_zigzag(parameters, _strip_supports(nx), _sin_loads(nx, a))
+    reference = _StripReference(angles, a, H, q0)
+    return result, reference
+
+
+def _cell_metrics(result, reference, angles, aoh, nx, q0=Q0):
+    """(w_hat fem, w_hat ref, w error, tau error, sigma_z recovery error)."""
+    a = aoh * H
+    layout = result.mesh
+    laminate = _laminate_from(_battery_material(angles))
+    per_node, layout_side = layout.per_node, layout.side
+    node = nx // 2
+    w_fem = result.displacement[per_node * node + 2 * layout_side]
+    w_ref = reference.fields(a / 2.0, 0.0)["w"]
+    normalize = 100.0 * E2 * H ** 3 / (q0 * a ** 4)
+    w_hat_fem, w_hat_ref = normalize * w_fem, normalize * w_ref
+    w_err = abs(w_hat_fem - w_hat_ref) / abs(w_hat_ref)
+
+    tau_fem = transverse_shear_profile(layout, result.displacement, laminate,
+                                       a / 4.0, Z_GRID)
+    tau_ref = np.array([reference.fields(a / 4.0, z)["tau_xz"] for z in Z_GRID])
+    tau_err = float(np.linalg.norm(tau_fem - tau_ref)
+                    / np.linalg.norm(tau_ref))
+
+    # sigma_z recovery at x = a/2: sigma_z(z) = -q0 - int_{-h/2}^{z} dtau/dx dz.
+    # dtau/dx comes from the central difference across the two element
+    # centres flanking a/2: a within-element difference would lose the
+    # curvature term (bilinear w gives d^2w/dx^2 = 0 inside one element).
+    width = a / nx
+    tau_plus = transverse_shear_profile(
+        layout, result.displacement, laminate, a / 2.0 + width / 2.0, Z_GRID)
+    tau_minus = transverse_shear_profile(
+        layout, result.displacement, laminate, a / 2.0 - width / 2.0, Z_GRID)
+    dtau_dx = (tau_plus - tau_minus) / width
+    integral = np.concatenate(
+        ([0.0], np.cumsum(0.5 * (dtau_dx[1:] + dtau_dx[:-1]) * np.diff(Z_GRID))))
+    sig_fem = -q0 - integral
+    sig_ref = np.array([reference.fields(a / 2.0, z)["sigma_z"] for z in Z_GRID])
+    sig_err = float(np.linalg.norm(sig_fem - sig_ref) / np.linalg.norm(sig_ref))
+    return w_hat_fem, w_hat_ref, w_err, tau_err, sig_err
+
+
+FROZEN = {  # measured 2026-12-22, nx = 64, z-grid 401 points, this machine
+    ("0100", 4.0): (2.89668033877198, 2.8903813543263635,
+                    0.002179291821194566, 0.10707534067881583,
+                    0.008959441398336924),
+    ("0100", 10.0): (0.9333631210866119, 0.9310934785871977,
+                     0.002437609704729168, 0.09391360376438046,
+                     0.002017935609798021),
+    ("0100", 20.0): (0.617312310209476, 0.6162180104970143,
+                     0.001775832081861827, 0.2399825284847673,
+                     0.0009625584831914154),
+    ("0100", 50.0): (0.5224864817654633, 0.5257812328264253,
+                     0.006266391524190604, 1.2656800906780397,
+                     0.0019305631817281965),
+    ("0100", 100.0): (0.4947325643950098, 0.5127746298189206,
+                      0.03518517565949422, 4.792211384714451,
+                      0.007014816506886657),
+    ("010900", 4.0): (3.3489135836826076, 3.3389704303005354,
+                      0.002977909984419126, 0.08808584192199606,
+                      0.006077544738574556),
+    ("010900", 10.0): (1.0369920763812706, 1.0351111795950962,
+                       0.0018170963885348647, 0.09745128522790451,
+                       0.004171533822166906),
+    ("010900", 20.0): (0.6790788672131063, 0.6780842382953148,
+                       0.0014668220578197204, 0.24121729209587303,
+                       0.004055801556774409),
+    ("010900", 50.0): (0.5730245079201615, 0.5765352918934872,
+                       0.006089451977511066, 1.2613551165191175,
+                       0.004064957019529249),
+    ("010900", 100.0): (0.5429554427231873, 0.5619693976705601,
+                        0.03383450242342062, 4.778907152001818,
+                        0.007348901228415046),
+    ("01090", 4.0): (6.436639455063293, 6.344307534081461,
+                     0.014553506507341751, 0.19553632324880693,
+                     0.02084982232962818),
+    ("01090", 10.0): (4.387795135971833, 4.269489214101834,
+                      0.027709619567427873, 0.3544429478247718,
+                      0.019254195304280203),
+    ("01090", 20.0): (4.064385276900345, 3.966657247121674,
+                      0.024637376937365972, 1.1817923444436063,
+                      0.018931896113472447),
+    ("01090", 50.0): (3.794377341141257, 3.8815509383510305,
+                      0.022458444728489603, 6.863072571873285,
+                      0.01932360773616227),
+    ("01090", 100.0): (3.2374851064873624, 3.86938152209555,
+                        0.1633068261684286, 23.435037109135433,
+                        0.027566562324829638),
+    ("010", 4.0): (4.649097035282616, 4.691880717044903,
+                   0.00911866356850461, 0.25071591193071535,
+                   0.04597135529589811),
+    ("010", 10.0): (2.943292661296263, 2.920292354424696,
+                    0.00787602886290406, 0.3429590475929628,
+                    0.05263621975920312),
+    ("010", 20.0): (2.6842806204278333, 2.659758490088836,
+                    0.00921968307663095, 0.8443266112694175,
+                    0.05427676062334192),
+    ("010", 50.0): (2.5205418076115715, 2.5864274836366987,
+                    0.02547362199093527, 4.716299085898933,
+                    0.05563771098088679),
+    ("010", 100.0): (2.2212836073855455, 2.5759376459232315,
+                     0.13767958983750006, 16.606083806040374,
+                     0.06134561123754239),
+}
+
+
+@pytest.fixture(scope="module")
+def battery():
+    """Metrics of the full battery grid: twenty cells at nx = 64."""
+    table = {}
+    for label in LAYUPS:
+        for aoh in AOH:
+            result, reference = _battery_case(LAYUPS[label], aoh, BATTERY_NX)
+            table[(label, aoh)] = _cell_metrics(
+                result, reference, LAYUPS[label], aoh, BATTERY_NX)
+            assert result.relative_residual <= 1e-8
+            assert result.strain_energy > 0.0
+    return table
+
+
+# --- C3: the reference's own physical gates ----------------------------------
+
+@pytest.mark.parametrize("label", LAYUPS)
+def test_reference_physical_gates_thick(label):
+    reference = _StripReference(LAYUPS[label], 4.0 * H, H, Q0)
+    assert reference.system_residual() <= 1e-8
+    assert reference.equilibrium_residual() <= 1e-6
+    work, two_u, closure = reference.clapeyron()
+    assert work > 0.0
+    assert closure <= 1e-10
+
+
+def test_reference_physical_gates_thin_noise_floor():
+    """At a/h = 100 the amplitudes reach ~1e5 and the difference check
+    lands on its roundoff floor (~1e-4 of the term scale); the imposed
+    conditions and the Clapeyron closure stay at rounding level."""
+    reference = _StripReference(LAYUPS["0100"], 100.0 * H, H, Q0)
+    assert reference.system_residual() <= 1e-8
+    assert reference.equilibrium_residual() <= 1e-3
+    work, two_u, closure = reference.clapeyron()
+    assert work > 0.0
+    assert closure <= 1e-10
+
+
+# --- the layout and the element ----------------------------------------------
+
+def _test_layout():
+    return ZigZagLayout(lx=4.0, ly=1.0, nx=8, ny=1, thickness=1.0,
+                        ply_count=3, origin=(0.0, 0.0, 0.0),
+                        e1=(1.0, 0.0, 0.0), e2=(0.0, 1.0, 0.0),
+                        e3=(0.0, 0.0, 1.0))
+
+
+def test_layout_dof_names_and_counts():
+    layout = _test_layout()
+    assert layout.per_node == 13
+    assert layout.side == 6
+    assert layout.node_count == 18
+    assert layout.dof_count == 18 * 13
+    assert layout.dof_names() == (
+        "ux0", "ux1", "ux2", "ux3", "cx1", "cx2",
+        "uy0", "uy1", "uy2", "uy3", "cy1", "cy2", "w")
+    assert layout.dof_labels()[13 * 5 + 12] == "node5/w"
+    assert layout.dof_labels()[13 * 0 + 0] == "node0/ux0"
+
+
+def test_basis_hats_peak_at_one_and_stay_continuous():
+    layout = _test_layout()
+    # hats of the interior interfaces z_1 = -h/6 and z_2 = +h/6 (n = 3)
+    assert layout.basis_value(4, 0, -1.0 / 6.0) == pytest.approx(1.0)
+    assert layout.basis_value(4, 1, -1.0 / 6.0) == pytest.approx(1.0)
+    assert layout.basis_value(5, 1, 1.0 / 6.0) == pytest.approx(1.0)
+    assert layout.basis_value(5, 2, 1.0 / 6.0) == pytest.approx(1.0)
+    # absent layers evaluate to exactly zero
+    assert layout.basis_value(4, 2, -1.0 / 6.0) == 0.0
+    assert layout.basis_value(5, 0, 1.0 / 6.0) == 0.0
+    # the global powers stay themselves inside every layer
+    for layer in range(3):
+        for power in range(4):
+            assert layout.basis_value(power, layer, 0.25) == pytest.approx(0.25 ** power)
+
+
+def test_element_stiffness_is_symmetric():
+    laminate = _laminate_from(_battery_material(LAYUPS["010900"]))
+    element = zigzag_element(0.0625, 1.0, laminate)
+    assert float(np.max(np.abs(element - element.T))
+                / np.linalg.norm(element, "fro")) <= 1e-12
+
+
+def test_element_carries_exactly_six_rigid_modes():
+    laminate = _laminate_from(_battery_material(LAYUPS["010900"]))
+    element = zigzag_element(0.0625, 1.0, laminate)
+    eigenvalues = np.linalg.eigvalsh(element)
+    scale = float(np.max(np.abs(eigenvalues)))
+    # ux0/uy0 translations, the in-plane rotation about z, the w translation
+    # and the two 3D rotations about x and y (ux = k z, w = -k x and the
+    # y mirror are exactly representable and shear-free in this kinematics)
+    assert np.count_nonzero(np.abs(eigenvalues) <= 1e-9 * scale) == 6
+
+
+# --- C1/C2: the frozen thresholds bind the thick domain ----------------------
+
+def test_c1_tau_profile_shape_threshold(battery):
+    """tau profile shape L2 <= 12% at a/h = 4, both palindromic layups."""
+    for label in PALINDROMIC:
+        assert battery[(label, 4.0)][3] <= 0.12
+
+
+def test_c2_w_hat_threshold(battery):
+    """w_hat <= 5% for the palindromic pair across the whole grid."""
+    for label in PALINDROMIC:
+        for aoh in AOH:
+            assert battery[(label, aoh)][2] <= 0.05
+
+
+def test_c2_recovered_sigma_z_threshold(battery):
+    """Recovered sigma_z L2 <= 2% at a/h = 4, both palindromic layups."""
+    for label in PALINDROMIC:
+        assert battery[(label, 4.0)][4] <= 0.02
+
+
+# --- C4/C5: the frozen vector table and battery membership --------------------
+
+def test_battery_frozen_vectors_double_run_byte_equal(battery):
+    """The frozen table of all twenty cells at nx = 64, tuple equality.
+
+    The table includes the non-palindromic [0/90/90] and the two-layer
+    [0/90] cells (SPEC C5 battery membership), each with its measured
+    thin-end values (the documented family limitation above).
+    """
+    assert set(battery) == set(FROZEN)
+    for case, expected in FROZEN.items():
+        assert battery[case] == expected
+
+
+def test_battery_is_deterministic_double_run():
+    """A second run of one cell reproduces the displacement bitwise."""
+    first, _ = _battery_case(LAYUPS["0100"], 4.0, BATTERY_NX)
+    second, _ = _battery_case(LAYUPS["0100"], 4.0, BATTERY_NX)
+    assert np.array_equal(first.displacement, second.displacement)
+    assert first.strain_energy == second.strain_energy
+
+
+def test_a3_convergence_chain_monotone_and_rr_bounded():
+    """Nested uniform refinement is Rayleigh-Ritz: the strain energy rises
+    monotonically toward the reference from below (0 violations)."""
+    reference = _StripReference(LAYUPS["0100"], 4.0 * H, H, Q0)
+    work, two_u, _ = reference.clapeyron()
+    exact_energy = two_u / 2.0
+    energies = []
+    for nx in (8, 16, 32, 64):
+        result, _ = _battery_case(LAYUPS["0100"], 4.0, nx)
+        energies.append(result.strain_energy)
+    assert all(energies[i] < energies[i + 1] for i in range(len(energies) - 1))
+    assert all(energy <= exact_energy for energy in energies)
+
+
+@pytest.mark.parametrize(("label", "aoh"), [
+    ("0100", 4.0), ("010900", 10.0), ("01090", 20.0), ("010", 100.0)])
+def test_c4_per_case_clapeyron_closes(label, aoh):
+    """|2U - W| / W <= 1e-10 with W rebuilt from the loads declaration."""
+    result, _ = _battery_case(LAYUPS[label], aoh, BATTERY_NX)
+    loads = _sin_loads(BATTERY_NX, aoh * H)
+    per_node, side = result.mesh.per_node, result.mesh.side
+    force = np.zeros(result.mesh.dof_count)
+    for key, vector in loads["nodal"].items():
+        node = int(key)
+        force[per_node * node] += vector[0]
+        force[per_node * node + side] += vector[1]
+        force[per_node * node + 2 * side] += vector[2]
+    work = float(result.displacement @ force)
+    assert abs(2.0 * result.strain_energy - work) / abs(work) <= 1e-10
+
+
+def test_c4_dense_and_sparse_paths_agree():
+    pytest.importorskip("scipy.sparse")
+    from anf.backends.scipy import SparseSolve
+
+    dense, _ = _battery_case(LAYUPS["0100"], 10.0, 32)
+    parameters = {"lx": 10.0 * H, "ly": STRIP_LY, "nx": 32, "ny": 1,
+                  "material": _battery_material(LAYUPS["0100"]),
+                  "orientation": None}
+    sparse = _solve_zigzag(parameters, _strip_supports(32),
+                           _sin_loads(32, 10.0 * H), sparse=SparseSolve())
+    # two different factorization paths (dense LAPACK vs sparse SuperLU) of
+    # the same system, compared at displacement amplitudes of order ten
+    amplitude = float(np.max(np.abs(dense.displacement)))
+    assert np.max(np.abs(dense.displacement
+                          - sparse.displacement)) <= 1e-9 * amplitude
+    assert sparse.relative_residual <= 1e-8
+    assert abs(dense.strain_energy - sparse.strain_energy) <= 1e-10 * abs(
+        dense.strain_energy)
+
+
+# --- schema 1.12: the declaration envelope ------------------------------------
+
+def _zigzag_document():
+    """A valid schema 1.12 declaration: a [0/90/0] plate under pressure."""
+    ply = {"material": {"kind": "orthotropic", "young_modulus_1": 25.0e9,
+                        "young_modulus_2": 1.0e9, "poisson_ratio_12": 0.25,
+                        "shear_modulus_12": 0.5e9},
+           "transverse_shear_13": 0.5e9, "transverse_shear_23": 0.2e9}
+    return {
+        "schema_version": "1.12",
+        "problem_type": "laminated_plate_zz",
+        "units": {"length": "m", "force": "N", "stress": "Pa"},
+        "model": {
+            "lx": 0.4, "ly": 0.3, "nx": 4, "ny": 3,
+            "material": {"kind": "laminate", "plies": [
+                dict(ply, angle_deg=0, thickness=0.004),
+                dict(ply, angle_deg=90, thickness=0.004),
+                dict(ply, angle_deg=0, thickness=0.004)]},
+            "orientation": {"origin": [0.0, 0.0, 0.0],
+                            "e1": [1.0, 0.0, 0.0], "e2": [0.0, 1.0, 0.0]},
+        },
+        "supports": {"bending": "hard_simply_supported",
+                      "inplane_mount": "minimal"},
+        "loads": {"pressure": 1.0e3},
+        "analysis": {"type": "static"},
+    }
+
+
+def test_schema_round_trip_solve_and_contract():
+    doc = _zigzag_document()
+    result = solve_laminated_plate_zigzag(doc)
+    assert isinstance(result, PlateZigZagResult)
+    assert result.relative_residual <= 1e-8
+    assert result.strain_energy > 0.0
+    assert result.mesh.dof_count == 20 * 13      # (nx+1)(ny+1) x (2n+7), n = 3
+    assert result.ply_angles_deg == (0.0, 90.0, 0.0)
+    assert result.verification_status == "solved_unverified"
+    assert result.dof_labels[13 * 9 + 12] == "node9/w"
+    assert result.element_ply_stresses.shape == (12, 3, 2, 3)
+    assert result.element_ply_stresses_material_axes.shape == (12, 3, 2, 3)
+    assert result.element_ply_transverse_shear.shape == (12, 3, 2, 2)
+    # global force balance: reactions + applied pressure resultant = 0
+    reactions = result.reactions.reshape(-1, result.mesh.per_node)
+    per_node = result.mesh.per_node
+    side = result.mesh.side
+    total = np.array([reactions[:, 0].sum(),
+                      reactions[:, side].sum(),
+                      reactions[:, 2 * side].sum()])
+    applied = np.array([0.0, 0.0, 1.0e3 * 0.4 * 0.3])
+    assert np.linalg.norm(total + applied) <= 1e-10 * float(np.linalg.norm(applied))
+
+
+def test_public_and_internal_entries_agree_and_hash_identically():
+    doc = _zigzag_document()
+    public = solve_laminated_plate_zigzag(doc)
+    spec = validate_laminated_plate_zz_model(doc)
+    internal = _solve_zigzag(spec.model, spec.supports, spec.loads)
+    assert internal.input_hash == public.input_hash
+    assert internal.input_hash == canonical_laminated_plate_zz_input_hash(spec)
+    assert np.array_equal(internal.displacement, public.displacement)
+
+
+# --- C5: the failure codes (the family convention) ---------------------------
+
+@pytest.mark.parametrize("label,mutate,code,path", [
+    ("invalid_angle_45",
+     lambda d: d["model"]["material"]["plies"][0].update(angle_deg=45.0),
+     "invalid_angle", "/model/material/plies/0/angle_deg"),
+    ("one_ply_below_count",
+     lambda d: d["model"]["material"].update(
+         plies=d["model"]["material"]["plies"][:1]),
+     "layer_count", "/model/material/plies"),
+    ("nine_plies_over_cap",
+     lambda d: d["model"]["material"].update(
+         plies=[dict(d["model"]["material"]["plies"][0])] * 9),
+     "layer_count", "/model/material/plies"),
+    ("ny_zero_strip_row",
+     lambda d: d["model"].update(ny=0),
+     "invalid_value", "/model/ny"),
+    ("nx_one",
+     lambda d: d["model"].update(nx=1),
+     "invalid_value", "/model/nx"),
+    ("mesh_over_dof_cap",
+     lambda d: d["model"].update(nx=64, ny=10),
+     "size_limit", "/model"),
+    ("unequal_thicknesses",
+     lambda d: d["model"]["material"]["plies"][0].update(thickness=0.005),
+     "invalid_value", "/model/material/plies"),
+    ("pattern_prescribed_overlap",
+     lambda d: d["supports"].update(prescribed={"0": {"w": 0.5}}),
+     "invalid_value", "/supports/prescribed/0/w"),
+    ("unknown_dof_name",
+     lambda d: d["supports"].update(prescribed={"1": {"ux4": 0.5}}),
+     "unsupported_constraint", "/supports/prescribed/1/ux4"),
+])
+def test_negative_battery(label, mutate, code, path):
+    doc = _zigzag_document()
+    mutate(doc)
+    with pytest.raises(ModelValidationError) as info:
+        validate_laminated_plate_zz_model(doc)
+    assert info.value.code == code, label
+    assert info.value.path == path, label
+
+
+def test_unsupported_pattern_is_singular():
+    doc = _zigzag_document()
+    doc["supports"] = {"bending": "hard_simply_supported",
+                       "inplane_mount": "prescribed_only", "prescribed": {}}
+    with pytest.raises(StructureSolveError) as info:
+        solve_laminated_plate_zigzag(doc)
+    assert info.value.code == "unstable_or_ill_conditioned"
+
+
+def test_schema_file_and_packaging_inventory():
+    schema_path = ROOT / "schemas" / "model-v1.12.json"
+    manifest_path = ROOT / "MANIFEST.in"
+    inventory_path = ROOT / ".github" / "workflows" / "release-files.json"
+    if not (schema_path.exists() and manifest_path.exists()
+            and inventory_path.exists()):
+        pytest.skip("schemas and the packaging inventory ship in the sdist only")
+    schema = json.loads(schema_path.read_text())
+    assert schema["properties"]["schema_version"]["const"] == "1.12"
+    assert schema["properties"]["problem_type"]["const"] == "laminated_plate_zz"
+    assert set(schema["required"]) == {
+        "schema_version", "problem_type", "units", "model", "supports", "loads",
+        "analysis"}
+    assert "include schemas/model-v1.12.json" in manifest_path.read_text()
+    inventory = json.loads(inventory_path.read_text())
+    assert "schemas/model-v1.12.json" in inventory["source_distribution"]
+    assert "tests/test_zigzag.py" in inventory["source_distribution"]
+    assert "anf/zigzag.py" in inventory["package"]
+
+
+def test_internal_entry_rejects_conflicting_prescriptions():
+    parameters = {"lx": 1.0, "ly": 1.0, "nx": 4, "ny": 2,
+                  "material": _battery_material(LAYUPS["010"]),
+                  "orientation": None}
+    with pytest.raises(ModelValidationError) as info:
+        _solve_zigzag(
+            parameters,
+            {"bending": "hard_simply_supported", "inplane_mount": "minimal",
+             "prescribed": {"0": {"w": 0.5}}},
+            {"nodal": {}, "pressure": 0.0})
+    assert info.value.code == "invalid_value"
