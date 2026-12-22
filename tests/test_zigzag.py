@@ -51,7 +51,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from scipy.linalg import expm
 
 from anf.laminates import _laminate_from
 from anf.model import (
@@ -133,6 +132,7 @@ class _StripReference:
     """
 
     def __init__(self, angles, a, h, q0=Q0):
+        from scipy.linalg import expm          # guaranteed by the callers' skips
         self.a, self.h, self.q0 = a, h, q0
         self.lam = math.pi / a
         self.n = len(angles)
@@ -207,6 +207,7 @@ class _StripReference:
 
     def modal(self, z):
         """(k, (U, W, U', W')) of the layer containing z, from its bottom."""
+        from scipy.linalg import expm          # guaranteed by the callers' skips
         step = self.h / self.n
         k = min(max(int(math.floor((z + self.h / 2.0) / step)), 0), self.n - 1)
         y = (expm(self._a(k) * (z - self.levels[k]))
@@ -454,6 +455,7 @@ FROZEN = {  # measured 2026-12-22, nx = 64, z-grid 401 points, this machine
 @pytest.fixture(scope="module")
 def battery():
     """Metrics of the full battery grid: twenty cells at nx = 64."""
+    pytest.importorskip("scipy.linalg")
     table = {}
     for label in LAYUPS:
         for aoh in AOH:
@@ -469,6 +471,7 @@ def battery():
 
 @pytest.mark.parametrize("label", LAYUPS)
 def test_reference_physical_gates_thick(label):
+    pytest.importorskip("scipy.linalg")
     reference = _StripReference(LAYUPS[label], 4.0 * H, H, Q0)
     assert reference.system_residual() <= 1e-8
     assert reference.equilibrium_residual() <= 1e-6
@@ -481,6 +484,7 @@ def test_reference_physical_gates_thin_noise_floor():
     """At a/h = 100 the amplitudes reach ~1e5 and the difference check
     lands on its roundoff floor (~1e-4 of the term scale); the imposed
     conditions and the Clapeyron closure stay at rounding level."""
+    pytest.importorskip("scipy.linalg")
     reference = _StripReference(LAYUPS["0100"], 100.0 * H, H, Q0)
     assert reference.system_residual() <= 1e-8
     assert reference.equilibrium_residual() <= 1e-3
@@ -582,6 +586,7 @@ def test_battery_frozen_vectors_double_run_byte_equal(battery):
 
 def test_battery_is_deterministic_double_run():
     """A second run of one cell reproduces the displacement bitwise."""
+    pytest.importorskip("scipy.linalg")
     first, _ = _battery_case(LAYUPS["0100"], 4.0, BATTERY_NX)
     second, _ = _battery_case(LAYUPS["0100"], 4.0, BATTERY_NX)
     assert np.array_equal(first.displacement, second.displacement)
@@ -591,6 +596,7 @@ def test_battery_is_deterministic_double_run():
 def test_a3_convergence_chain_monotone_and_rr_bounded():
     """Nested uniform refinement is Rayleigh-Ritz: the strain energy rises
     monotonically toward the reference from below (0 violations)."""
+    pytest.importorskip("scipy.linalg")
     reference = _StripReference(LAYUPS["0100"], 4.0 * H, H, Q0)
     work, two_u, _ = reference.clapeyron()
     exact_energy = two_u / 2.0
@@ -606,6 +612,7 @@ def test_a3_convergence_chain_monotone_and_rr_bounded():
     ("0100", 4.0), ("010900", 10.0), ("01090", 20.0), ("010", 100.0)])
 def test_c4_per_case_clapeyron_closes(label, aoh):
     """|2U - W| / W <= 1e-10 with W rebuilt from the loads declaration."""
+    pytest.importorskip("scipy.linalg")
     result, _ = _battery_case(LAYUPS[label], aoh, BATTERY_NX)
     loads = _sin_loads(BATTERY_NX, aoh * H)
     per_node, side = result.mesh.per_node, result.mesh.side
