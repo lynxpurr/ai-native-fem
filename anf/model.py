@@ -54,6 +54,7 @@ _ZIGZAG = "laminated_plate_zz"
 _ZIGZAG_PLY_CAP = 8
 _ZIGZAG_DOF_LIMIT = 2400
 _ZIGZAG_PROJECTION = "anf.laminated_plate_zz.v1"
+_ZIGZAG_MODAL_PROJECTION = "anf.laminated_plate_zz_modal.v1"
 
 
 class ModelValidationError(ValueError):
@@ -1048,6 +1049,90 @@ def _zigzag(parameters, supports, loads):
     return parameters, loads, supports
 
 
+def _zigzag_modal_material(value, path):
+    """Validate the schema 1.16 material block: 1.15 plus per-ply density.
+
+    Modal declarations carry mass, so every ply states its ``density``
+    (kg/m^3, positive) as a required field; the 0/90 cross-ply, 2..8 ply
+    and one-thickness rules are those of the 1.15 block.
+    """
+    if not isinstance(value, Mapping):
+        raise ModelValidationError(path, "invalid_type", "expected an object")
+    plies = value.get("plies")
+    if not isinstance(plies, (list, tuple)):
+        raise ModelValidationError(_pointer(path, "plies"), "invalid_type",
+                                   "expected an array of plies")
+    densities = []
+    stripped = []
+    for index, ply in enumerate(plies):
+        ply_path = _pointer(_pointer(path, "plies"), index)
+        if not isinstance(ply, Mapping) or "density" not in ply:
+            raise ModelValidationError(_pointer(ply_path, "density"),
+                                       "missing_field",
+                                       "a modal ply states its density in kg/m^3")
+        densities.append(_positive(ply["density"],
+                                   _pointer(ply_path, "density")))
+        stripped.append({key: item for key, item in ply.items()
+                         if key != "density"})
+    material = _zigzag_material({"kind": value.get("kind"), "plies": stripped},
+                                path)
+    for ply, density in zip(material["plies"], densities):
+        ply["density"] = density
+    return material
+
+
+def _zigzag_modal(parameters, supports, loads):
+    """Validate a schema 1.16 zig-zag modal declaration.
+
+    The model block is the 1.15 envelope with a required per-ply density;
+    a modal declaration carries no loads (the 1.4 precedent) and every
+    prescribed support value must be zero (the 1.6 precedent).  ``nx >= 2``
+    and ``ny >= 1`` keep the strip calibre legal; the 2400-DOF mesh cap of
+    the 1.15 family applies unchanged.
+    """
+    parameters = _fields(parameters, "/model",
+                         ("lx", "ly", "nx", "ny", "material"),
+                         {"orientation": None})
+    for name in ("lx", "ly"):
+        parameters[name] = _positive(parameters[name], f"/model/{name}")
+    parameters["nx"] = _count(parameters["nx"], "/model/nx", 2,
+                              _FLAT_NODE_LIMIT - 1)
+    parameters["ny"] = _count(parameters["ny"], "/model/ny", 1,
+                              _FLAT_NODE_LIMIT - 1)
+    parameters["material"] = _zigzag_modal_material(parameters["material"],
+                                                    "/model/material")
+    ply_count = len(parameters["material"]["plies"])
+    per_node = 2 * ply_count + 7
+    nodes = (parameters["nx"] + 1) * (parameters["ny"] + 1)
+    if per_node * nodes > _ZIGZAG_DOF_LIMIT:
+        raise ModelValidationError("/model", "size_limit",
+                                   "zig-zag plate meshes are limited to "
+                                   f"{_ZIGZAG_DOF_LIMIT} DOFs")
+    parameters["thickness"] = sum(ply["thickness"]
+                                  for ply in parameters["material"]["plies"])
+    if parameters["orientation"] is not None:
+        parameters["orientation"] = _flat_field_orientation(
+            parameters["orientation"], "/model/orientation")
+        if parameters["orientation"]["e3"][2] < 0.0:
+            raise ModelValidationError(
+                "/model/orientation/e2", "invalid_value",
+                "orientation must be right-handed: plies stack bottom-to-top "
+                "along e3 = e1 x e2 and a left-handed basis is rejected")
+    if isinstance(loads, Mapping) and loads:
+        raise ModelValidationError(
+            _pointer("/loads", next(iter(loads))), "unknown_field",
+            "a modal declaration carries no loads")
+    supports, loads = _zigzag_supports_loads(
+        supports, {}, nodes, ply_count, parameters["nx"], parameters["ny"])
+    for key, row in supports["prescribed"].items():
+        for name, value in row.items():
+            if value != 0.0:
+                raise ModelValidationError(
+                    f"/supports/prescribed/{key}/{name}", "unsupported_constraint",
+                    "modal supports must be zero displacements")
+    return parameters, loads, supports
+
+
 def _frame3d_section(value, path):
     row = _fields(value, path, ("area", "iy", "iz", "j", "ip"))
     return {name: _positive(row[name], _pointer(path, name))
@@ -1344,7 +1429,7 @@ class ModelSpec:
         supports_block = None
         if isinstance(doc, Mapping) and "supports" in doc:
             declared = doc.get("schema_version")
-            if declared in ("1.8", "1.9", "1.10", "1.11", "1.15"):
+            if declared in ("1.8", "1.9", "1.10", "1.11", "1.15", "1.16"):
                 supports_block = doc["supports"]
                 doc = {key: value for key, value in doc.items() if key != "supports"}
             elif declared is not None:
@@ -1367,6 +1452,8 @@ class ModelSpec:
             kinds = (_SOLID_BLOCK,)
         elif version == "1.15":
             kinds = (_ZIGZAG,)
+        elif version == "1.16":
+            kinds = (_ZIGZAG,)
         kind = _choice(doc["problem_type"], "/problem_type", kinds, "unsupported_problem")
         units = _fields(doc["units"], "/units", _SI)
         for name, expected in _SI.items():
@@ -1384,6 +1471,10 @@ class ModelSpec:
             analysis = _fields(doc["analysis"], "/analysis", ("type",), {"modes": 4})
             _choice(analysis["type"], "/analysis/type", (_BUCKLING,), "unsupported_analysis")
             analysis_type, modes = _BUCKLING, _count(analysis["modes"], "/analysis/modes", 1, 20)
+        elif version == "1.16":
+            analysis = _fields(doc["analysis"], "/analysis", ("type",), {"modes": 6})
+            _choice(analysis["type"], "/analysis/type", ("modal",), "unsupported_analysis")
+            analysis_type, modes = "modal", _count(analysis["modes"], "/analysis/modes", 1, 20)
         else:
             analysis = _fields(doc["analysis"], "/analysis", ("type",))
             _choice(analysis["type"], "/analysis/type", ("static",), "unsupported_analysis")
@@ -1409,7 +1500,8 @@ class ModelSpec:
         elif kind == _ZIGZAG:
             if supports_block is None:
                 raise ModelValidationError("/supports", "missing_field", "field is required")
-            model, loads, supports = _zigzag(doc["model"], supports_block, doc["loads"])
+            validator = _zigzag_modal if version == "1.16" else _zigzag
+            model, loads, supports = validator(doc["model"], supports_block, doc["loads"])
         elif kind == _SPATIAL:
             model, loads, mesh = _frame3d(doc["model"], doc["loads"])
         elif kind == _STRUCTURE:
@@ -1609,6 +1701,11 @@ def validate_laminated_plate_zz_model(doc):
     return _validate_model(doc, ("1.15",))
 
 
+def validate_laminated_plate_zz_modal_model(doc):
+    """Validate a schema 1.16 zig-zag modal declaration without solving."""
+    return _validate_model(doc, ("1.16",))
+
+
 def canonical_laminated_plate_zz_input_hash(model):
     """Return the SHA-256 for a validated schema 1.15 zig-zag declaration.
 
@@ -1619,4 +1716,17 @@ def canonical_laminated_plate_zz_input_hash(model):
     payload = validated.to_dict()
     del payload["schema_version"]
     payload["projection"] = _ZIGZAG_PROJECTION
+    return sha256(_json(payload).encode("utf-8")).hexdigest()
+
+
+def canonical_laminated_plate_zz_modal_input_hash(model):
+    """Return the SHA-256 for a validated schema 1.16 zig-zag modal declaration.
+
+    The projection excludes solving options: the returned mode count does
+    not change the hash.
+    """
+    validated = _validate_model(model, ("1.16",))
+    payload = validated.to_dict()
+    del payload["schema_version"]
+    payload["projection"] = _ZIGZAG_MODAL_PROJECTION
     return sha256(_json(payload).encode("utf-8")).hexdigest()
