@@ -374,3 +374,41 @@ recovery integrated from the traction-free top face, whose closure on the
 loaded bottom face carries the applied pressure. See the
 [model format](model-format.md) and the
 [validation record](validation.md).
+
+## Zig-zag modal analysis
+
+`anf.zigzag.solve_laminated_plate_zigzag_modal` (schema 1.16
+`laminated_plate_zz`, design record D45) solves the free-vibration problem
+`K phi = lambda M phi` of the same zig-zag element as the static 1.15
+family: the consistent mass is the companion assembly of
+`anf.zigzag.zigzag_element` — `integral of rho_ply (u_x^2 + u_y^2 + w^2) dV`
+with `rho * I_3` on the displacement components (no ux/uy/w cross terms),
+the same 2x2 in-plane and 4-point per-layer Gauss skeleton, per-ply
+densities (a required `density` on every ply) and the rotary inertia of the
+through-thickness expansion included automatically (no reduction, no
+lumping). The declaration carries no loads (the 1.4 precedent) and every
+prescribed support value must be zero (the 1.6 precedent); the analysis
+block is `{"type": "modal", "modes": n}` with `n` from 1 to 20 (default 6).
+
+The solve constrains the free DOFs and calls the dense SciPy generalized
+eigensolver on the full spectrum (the 2400-DOF cap of the 1.15 family
+bounds the cost), then classifies the ascending spectrum by the
+mass-weighted `w` kinetic energy share `phi^T M_ww phi / phi^T M phi`:
+membrane ghost modes — a leading prefix with a share below 0.05 that
+revives in the ux2/cx-rich channels under the static battery's mounts —
+are counted in `spurious_mode_count` and never returned; the returned
+physical modes (share above 0.9) are mass-normalized, sign-fixed to a
+positive largest component and carry the per-mode residual
+`||K phi - lambda M phi|| / (||K phi|| + lambda ||M phi||)`. The result
+contract is `anf.zigzag.PlateZigZagModalResult`; `dof_labels` are the
+full-layout `ZigZagLayout` strings (`"node3/uy1"`), with zero rows on the
+constrained DOFs.
+
+The modal battery covers the two palindromic stacks `[0/90/0]` (nx = 91)
+and `[0/90/90/0]` (nx = 79) over `a/h` in {4, 10, 20, 50, 100} against a
+clean-room elastodynamic strip reference (`A(w^2)` per-layer system,
+LU-determinant characteristic scan and `brentq`); asymmetric stacks are
+out of scope — their B-coupled membrane component cannot be isolated under
+pin mounts (a support-isolation limit, recorded as such in the SPEC). See
+the [model format](model-format.md), the [modal guide](modal.md) and the
+[validation record](validation.md).

@@ -625,3 +625,60 @@ Rayleigh-Ritz refinement chain (strain energy monotonically increasing
 and bounded by the reference energy), per-case Clapeyron against an
 independently rebuilt load vector, dense/sparse path agreement, and the
 schema failure codes of the family convention.
+
+## Zig-zag modal analysis
+
+The `laminated_plate_zz` modal battery (schema 1.16, `tests/test_zigzag.py`)
+compares the consistent-mass element with a clean-room elastodynamic (x, z)
+strip: the y-invariant plate of infinite extent carries `eps_y = 0` (the
+plane-strain Pagano calibre — a different relaxation from the static
+battery's `sigma_y = 0` block, whose free transverse node rows belong to
+the loaded calibre). The per-layer first-order system `y' = A(w^2) y`
+carries the inertia in the two C-quotient diagonals; both faces are
+traction-free, and the natural frequencies are the roots of the
+determinant of the homogeneous face/interface condition matrix (an
+LU-determinant sign scan on a log grid plus `brentq`, bracketed by
+`max(40 w_EB, 5)` so the thickness-shear/stretch families — they scale
+with h, not a — stay inside the bracket at every a/h). The reference's
+own physical gates run inside the test: imposed conditions to rounding, a
+central-difference dynamic-equilibrium check with the inertia terms
+strictly inside each layer, the Rayleigh identity
+`w^2 = int(sig:eps)/int(rho |v|^2)` on the full integral, and the
+cross-mode mass orthogonality.
+
+The battery layups are the two palindromic stacks — [0/90/0] at nx = 91
+(2392 DOFs) and [0/90/90/0] at nx = 79 (2400 DOFs), each the largest
+mesh under the family's 2400-DOF cap — over a/h in {4, 10, 20, 50, 100},
+on the static battery's strip mounts (SS strip ends plus the minimal
+in-plane mount). Asymmetric stacks are explicitly out of scope: their
+B-coupled membrane component `u0(x) = U0 cos(lx)` is nonzero at every pin
+candidate, so no mount isolates the family root (the corner mount splits
+the coupled mode, a midspan mount lets it escape below the root, and no
+mount leaves an exact zero-energy translation).
+
+The frozen thresholds (owner, 2026-12-24, design record D45-5): omega_1
+closed loop at 0.5% for a/h in {4, 10, 20, 50} and 1.5% at a/h = 100
+(measured worst +0.176%/+1.04%); the mode-shape z-profile closure
+(best-fit scale at x = a/4, the reference normalized to max-|coefficient|
+= 1) at 3e-2 for a/h = 4 and 5e-3 beyond (measured worst 1.80e-2/2.74e-2
+at a/h = 4, with a 1.1x margin known thin at [0/90/90/0]); the FEM
+eigenpair residual (the 1.4 exact form) at 2e-8 for a/h <= 20 and 2e-7
+beyond (thin strips pencil-condition the spectrum, measured worst
+2.9e-8); ghost separation with the mass-weighted `w` kinetic share
+(ghosts below 0.05 in the leading prefix, physical modes above 0.9,
+measured ~1e-7-scale shares for ghosts and 0.998-1.000 for the returned
+modes). The spurious counts are frozen exactly (3/3/2/1/1 and 3/3/3/1/1
+across the grid).
+
+The frozen vector table (eigenvalues on both sides, the closure ratio and
+the profile closure) is asserted at a relative 1e-6; the per-mode
+residuals and the reference gate levels are roundoff-dominated and are
+gated, not frozen, and one machine's bitwise reproducibility is asserted
+by a deterministic double run. The remaining anchors: an independently
+scattered (K, M) pair reproduces the solver's frequencies bitwise (the
+research machine's own assembly defense, ported), the returned modes'
+kinetic shares recompute above 0.9 from an independently scattered mass
+matrix, the mass element is symmetric positive definite with the w-only
+field integrating to the element mass exactly, and the schema failure
+codes follow the family convention (density required, loads rejected,
+zero-only prescriptions, the 2400-DOF cap, mode count bounds).
