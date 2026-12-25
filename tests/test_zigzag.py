@@ -1415,10 +1415,14 @@ def test_modal_c5_reference_physical_gates(label, aoh, modal_battery):
 def test_modal_frozen_vectors_rel_1e6(label, aoh, modal_battery):
     """Frozen vectors at the rel-1e-6 cross-platform tolerance.
 
-    The eigenvalues (both sides), the closure ratio, the rel closure and
-    the profile closure are discretization-driven and stable; the residual
-    and the reference gate levels are roundoff-dominated and are gated,
-    not frozen.  The spurious counts are exact.
+    The eigenvalues (both sides), the closure ratio and the rel closure
+    are discretization-driven and stable; the residual, the reference gate
+    levels and the profile closure are roundoff-amplified and are gated,
+    not frozen — the thin-cell profile closures are differences of O(1)
+    amplitudes down to ~1e-4 and drifted ~3e-6 relative across LAPACK
+    builds (measured on the Windows 3.12 leg of this PR's first CI run).
+    The profile keeps its C2 gate and its same-machine bitwise double-run
+    anchor.  The spurious counts are exact.
     """
     frozen = MODAL_FROZEN[(label, aoh)]
     cell = modal_battery[(label, aoh)]
@@ -1428,7 +1432,6 @@ def test_modal_frozen_vectors_rel_1e6(label, aoh, modal_battery):
         assert measured == pytest.approx(target, rel=1e-6)
     assert cell["rel"] == pytest.approx(frozen[2], rel=1e-6)
     assert cell["spurious"] == frozen[3]
-    assert cell["profile"] == pytest.approx(frozen[5], rel=1e-6)
 
 
 def test_modal_battery_is_deterministic_double_run():
