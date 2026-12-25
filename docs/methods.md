@@ -409,6 +409,12 @@ and `[0/90/90/0]` (nx = 79) over `a/h` in {4, 10, 20, 50, 100} against a
 clean-room elastodynamic strip reference (`A(w^2)` per-layer system,
 LU-determinant characteristic scan and `brentq`); asymmetric stacks are
 out of scope — their B-coupled membrane component cannot be isolated under
-pin mounts (a support-isolation limit, recorded as such in the SPEC). See
-the [model format](model-format.md), the [modal guide](modal.md) and the
+pin mounts (a support-isolation limit, recorded as such in the SPEC). The
+result serializes through the family module:
+`anf.zigzag.save_zigzag_modal_result` writes the versioned
+`modal-results-v1.16` artifact directory (manifest last, arrays
+digest-checked) and `anf.zigzag.load_zigzag_modal_result` restores it
+after revalidating the declaration, the input hash, the DOF label order,
+the array shapes and the digest. See the
+[model format](model-format.md), the [modal guide](modal.md) and the
 [validation record](validation.md).

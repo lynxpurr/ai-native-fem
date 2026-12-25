@@ -22,6 +22,10 @@ schema 1.16 entry is `anf.zigzag.solve_laminated_plate_zigzag_modal`; its
 declaration carries a required per-ply `density`, no loads, and returns
 `PlateZigZagModalResult` with `spurious_mode_count` — the leading membrane
 ghost prefix of the ascending spectrum — alongside the physical modes.
+Schema 1.16 results serialize as `modal-results-v1.16` artifacts
+(`anf.zigzag.save_zigzag_modal_result` / `load_zigzag_modal_result`,
+manifest published last, arrays digest-checked, full-layout `"node3/uy1"`
+DOF labels); the 1.4 artifacts above keep their own contract.
 
 ## Model
 

@@ -204,8 +204,12 @@ value must be zero (the 1.6 precedent). The solve returns the in-memory
 full-layout DOF labels (`"node3/uy1"`), frequencies, per-mode eigenpair
 residuals and `spurious_mode_count`, the leading ghost prefix of the
 ascending spectrum (membrane modes whose mass-weighted `w` kinetic share
-is below 0.05, counted before the first returned mode). No CLI, MCP or
-artifact surface ships with this schema.
+is below 0.05, counted before the first returned mode). The result
+serializes as a versioned `modal-results-v1.16` artifact directory —
+`anf.zigzag.save_zigzag_modal_result` publishes the manifest last and
+`anf.zigzag.load_zigzag_modal_result` revalidates the declaration, the
+input hash, the DOF label order, the array shapes and the array digest;
+no CLI or MCP surface ships with this schema.
 
 The reader checks model-derived array names, shapes, units and positions,
 then compares member lengths and NPY headers before loading numeric data.

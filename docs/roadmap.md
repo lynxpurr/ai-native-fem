@@ -368,6 +368,31 @@ The module ships an in-memory result with no artifact, CLI or MCP
 surface; see [Zig-zag laminated
 plates](methods.md#zig-zag-laminated-plates).
 
+## Zig-zag modal analysis in 0.3.0
+
+Schema 1.16 opens the modal surface of the zig-zag family: the same
+element as the 1.15 statics with a consistent mass (the companion
+assembly on the same Gauss skeleton, per-ply densities, rotary inertia
+included, no reduction), a dense constrained generalized eigensolve under
+the family's 2400-DOF cap, and the ghost classifier on the mass-weighted
+`w` kinetic energy share — membrane ghosts of the ascending spectrum
+count in `spurious_mode_count` (a leading prefix below 0.05 before the
+first returned physical mode, physical modes above 0.9) and are never
+returned. The frozen battery covers the two palindromic stacks
+([0/90/0] at nx = 91, [0/90/90/0] at nx = 79 — the cap-conforming
+maxima) over a/h {4, 10, 20, 50, 100} against a clean-room elastodynamic
+strip reference: omega_1 closed loop within 0.5% (1.5% at a/h = 100,
+measured worst +1.04%), the mode-shape z-profile closure within 3e-2 at
+a/h = 4 and 5e-3 beyond (measured worst 2.74e-2), eigenpair residuals
+(the 1.4 exact form) within 2e-8/2e-7 by calibre. Asymmetric stacks are
+out of scope — the B-coupled membrane component admits no isolating pin
+mount (a support-isolation limit of the eigenproblem, recorded in the
+SPEC, not a discretization defect). Results serialize as versioned
+`modal-results-v1.16` artifacts through the family module (manifest
+published last, arrays digest-checked, the reader pinning schema 1.16);
+no CLI or MCP surface. See [Zig-zag modal
+analysis](methods.md#zig-zag-modal-analysis).
+
 ## Plate research
 
 The rectangular MITC4 implementation covers hard simply supported edges under
