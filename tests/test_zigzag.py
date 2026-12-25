@@ -1415,14 +1415,15 @@ def test_modal_c5_reference_physical_gates(label, aoh, modal_battery):
 def test_modal_frozen_vectors_rel_1e6(label, aoh, modal_battery):
     """Frozen vectors at the rel-1e-6 cross-platform tolerance.
 
-    The eigenvalues (both sides), the closure ratio and the rel closure
-    are discretization-driven and stable; the residual, the reference gate
-    levels and the profile closure are roundoff-amplified and are gated,
-    not frozen — the thin-cell profile closures are differences of O(1)
-    amplitudes down to ~1e-4 and drifted ~3e-6 relative across LAPACK
-    builds (measured on the Windows 3.12 leg of this PR's first CI run).
-    The profile keeps its C2 gate and its same-machine bitwise double-run
-    anchor.  The spurious counts are exact.
+    Only the eigenvalues (both sides, observed cross-LAPACK drift <= 5e-9
+    against a 1e-6 tolerance) and the integer spurious counts are frozen
+    comparisons.  Every derived-difference metric — the rel closure, the
+    profile closure, the residuals, the reference gate levels — is
+    roundoff-amplified on the thin cells (a ~1e-6-scale difference of
+    O(1e-3)-scale frequencies amplifies ~5e-9 eigenvalue drift to ~3e-5
+    relative; this PR's CI legs measured 1.2e-6 on Linux 3.12 and 2.7e-6
+    on Windows 3.12 before the split) and stays under its acceptance gate
+    (C1/C2/C4/C5) plus the same-machine bitwise double run.
     """
     frozen = MODAL_FROZEN[(label, aoh)]
     cell = modal_battery[(label, aoh)]
@@ -1430,7 +1431,6 @@ def test_modal_frozen_vectors_rel_1e6(label, aoh, modal_battery):
         assert measured == pytest.approx(target, rel=1e-6)
     for measured, target in zip(cell["omega_fem"], frozen[1]):
         assert measured == pytest.approx(target, rel=1e-6)
-    assert cell["rel"] == pytest.approx(frozen[2], rel=1e-6)
     assert cell["spurious"] == frozen[3]
 
 
