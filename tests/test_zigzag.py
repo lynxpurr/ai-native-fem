@@ -1665,3 +1665,105 @@ def test_modal_schema_file_shape():
     assert schema["properties"]["loads"] == {
         "type": "object", "additionalProperties": False,
         "description": "A modal declaration carries no loads (the schema 1.4 precedent)."}
+
+
+# --- ANF-032 PR C: versioned modal result artifacts (schema 1.16) -----------
+
+def test_modal_artifact_round_trip(tmp_path):
+    """Save and load a 1.16 modal artifact; every field survives."""
+    pytest.importorskip("scipy.linalg")
+    from anf.zigzag import (ZigZagModalArtifactError,
+                            load_zigzag_modal_result,
+                            save_zigzag_modal_result)
+    document = _modal_document()
+    result = solve_laminated_plate_zigzag_modal(document)
+    directory = save_zigzag_modal_result(result, tmp_path, "modal-result")
+    assert sorted(p.name for p in directory.iterdir()) == [
+        "arrays.npz", "manifest.json"]
+    restored = load_zigzag_modal_result(directory)
+    assert restored.input_hash == result.input_hash
+    assert restored.mode_count == result.mode_count
+    assert restored.spurious_mode_count == result.spurious_mode_count
+    assert restored.truncated == result.truncated
+    assert restored.dof_labels == result.dof_labels
+    for name in ("eigenvalues", "omega_rad_s", "frequencies_hz", "residuals"):
+        assert np.array_equal(getattr(restored, name), getattr(result, name))
+    assert np.array_equal(restored.modes, result.modes)
+    assert restored.verification_status == result.verification_status
+    assert restored.model.schema_version == "1.16"
+    manifest = json.loads((directory / "manifest.json").read_text())
+    assert set(manifest) == {
+        "schema_version", "kind", "model", "input_hash", "mode_count",
+        "spurious_mode_count", "truncated", "diagnostics", "versions",
+        "dof_labels", "arrays", "arrays_sha256"}
+    assert manifest["kind"] == "modal_result"
+    assert manifest["dof_labels"][0] == "node0/ux0"
+
+
+def test_modal_artifact_rejects_fixture_results(tmp_path):
+    """Internal-entry fixtures carry no declaration and cannot publish."""
+    pytest.importorskip("scipy.linalg")
+    from anf.zigzag import ZigZagModalArtifactError, save_zigzag_modal_result
+    result = _solve_zigzag_modal(
+        {"lx": 4.0, "ly": 1.0, "nx": 8, "ny": 1,
+         "material": _modal_material(LAYUPS["0100"]), "orientation": None},
+        _strip_supports(8), 3)
+    assert result.model is None
+    with pytest.raises(ZigZagModalArtifactError):
+        save_zigzag_modal_result(result, tmp_path, "fixture")
+
+
+def _tampered_artifact(tmp_path, mutate):
+    """Save one artifact, mutate it, return the directory."""
+    from anf.zigzag import save_zigzag_modal_result
+    result = solve_laminated_plate_zigzag_modal(_modal_document())
+    directory = save_zigzag_modal_result(result, tmp_path, "modal-result")
+    mutate(directory)
+    return directory
+
+
+@pytest.mark.parametrize(("label", "mutate", "message"), [
+    ("digest",
+     lambda d: (d / "arrays.npz").write_bytes(b"tampered"),
+     "array digest does not match the manifest"),
+    ("schema_version",
+     lambda d: (d / "manifest.json").write_text(
+         (d / "manifest.json").read_text().replace('"1.16"', '"1.4"', 1)),
+     "unsupported zig-zag modal result schema"),
+    ("unexpected_entry",
+     lambda d: (d / "extra.txt").write_text("x"),
+     "unexpected zig-zag modal artifact entries"),
+    ("labels",
+     lambda d: (d / "manifest.json").write_text(
+         (d / "manifest.json").read_text().replace('"node0/ux0"', '"node0/w"')),
+     "DOF label order does not match the declared mesh"),
+    ("input_hash",
+     lambda d: (d / "manifest.json").write_text(
+         (d / "manifest.json").read_text().replace(
+             '"input_hash": "', '"input_hash": "0', 1)),
+     "input hash does not match the model"),
+])
+def test_modal_artifact_tamper_negative(label, mutate, message, tmp_path):
+    pytest.importorskip("scipy.linalg")
+    from anf.zigzag import ZigZagModalArtifactError, load_zigzag_modal_result
+    with pytest.raises(ZigZagModalArtifactError) as info:
+        load_zigzag_modal_result(_tampered_artifact(tmp_path, mutate))
+    assert message in str(info.value)
+
+
+def test_modal_results_schema_file_and_inventory():
+    schema_path = ROOT / "schemas" / "modal-results-v1.16.json"
+    if not schema_path.exists():
+        pytest.skip("schemas ship in the sdist only")
+    schema = json.loads(schema_path.read_text())
+    assert schema["properties"]["schema_version"]["const"] == "1.16"
+    assert schema["properties"]["kind"]["const"] == "modal_result"
+    assert "spurious_mode_count" in schema["required"]
+    assert "rigid_mode_count" not in schema["required"]
+    items = schema["properties"]["dof_labels"]["items"]
+    assert items["type"] == "string"
+    inventory = json.loads(
+        (ROOT / ".github" / "workflows" / "release-files.json").read_text())
+    for name in ("schemas/model-v1.16.json", "schemas/modal-results-v1.16.json",
+                 "docs/releases/0.3.0.md"):
+        assert name in inventory["source_distribution"]

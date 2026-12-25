@@ -33,11 +33,18 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from hashlib import sha256
+from io import BytesIO
+import json
 import math
+from pathlib import Path
+import struct
+from zipfile import BadZipFile
+import zlib
 
 import numpy as np
 
 from ._linear import MAX_RELATIVE_RESIDUAL, relative_residual
+from .artifacts import _HEADER_LIMIT, _read_arrays, _read_regular, _require_directory
 from .assembly import DenseAssembly
 from .fields import _scaled_residual, _stability_checked_solve, _versions
 from .laminates import Laminate, _laminate_from, ply_transverse_shear
@@ -60,6 +67,8 @@ __all__ = [
     "ZZField",
     "solve_laminated_plate_zigzag",
     "solve_laminated_plate_zigzag_modal",
+    "save_zigzag_modal_result",
+    "load_zigzag_modal_result",
     "recover_zz_field",
     "transverse_shear_profile",
     "zigzag_element",
@@ -850,7 +859,10 @@ class PlateZigZagModalResult:
     modes: True when fewer than the requested count were available.
     ``residuals`` carries the per-mode generalized eigenpair residual
     ``||K phi - lambda M phi|| / (||K phi|| + lambda ||M phi||)``.
-    ``verification_status`` stays ``solved_unverified``.
+    ``model`` is the validated declaration of the public entry (None on
+    internal-entry fixtures, which carry hand-built normalized inputs);
+    :func:`save_zigzag_modal_result` requires it.  ``verification_status``
+    stays ``solved_unverified``.
     """
 
     mesh: ZigZagLayout
@@ -867,6 +879,7 @@ class PlateZigZagModalResult:
     diagnostics: tuple
     versions: dict
     input_hash: str
+    model: object = None
     verification_status: str = "solved_unverified"
 
     @property
@@ -908,9 +921,11 @@ def solve_laminated_plate_zigzag_modal(model, count=None):
     iterative solver is used.
     """
     spec = validate_laminated_plate_zz_modal_model(model)
-    return _solve_zigzag_modal(spec.model, spec.supports,
-                               spec.modes if count is None else count,
-                               input_hash=canonical_laminated_plate_zz_modal_input_hash(spec))
+    result = _solve_zigzag_modal(
+        spec.model, spec.supports, spec.modes if count is None else count,
+        input_hash=canonical_laminated_plate_zz_modal_input_hash(spec))
+    object.__setattr__(result, "model", spec)
+    return result
 
 
 def _normalized_modal_hash(parameters, supports):
@@ -1081,3 +1096,231 @@ def _solve_zigzag_modal(parameters, supports, count, *, input_hash=None):
         versions=_versions(),
         input_hash=input_hash or _normalized_modal_hash(parameters, supports),
     )
+
+
+# --- versioned modal result artifacts (schema 1.16, kind modal_result) ------
+#
+# The serialization follows the schema 1.4 modal artifact contract (the
+# family-module placement is the D45 round-3 pin: the artifact code rides
+# with anf/zigzag.py, not the top-level anf/artifacts.py): a directory of
+# manifest.json (published last) and arrays.npz, the manifest carrying the
+# twelve frozen fields with the zig-zag full-layout DOF labels as single
+# ``"node3/uy1"`` strings, the reader pinning schema_version "1.16".
+
+_ZIGZAG_MODAL_JSON_LIMIT = 1024 * 1024
+_ZIGZAG_MODAL_ARRAY_LIMIT = 1024 * 1024
+_ZIGZAG_MODAL_MANIFEST = "manifest.json"
+_ZIGZAG_MODAL_ARRAYS = "arrays.npz"
+_ZIGZAG_MODAL_FIELDS = ("eigenvalues", "omega_rad_s", "frequencies_hz",
+                        "modes", "residuals")
+
+
+class ZigZagModalArtifactError(ValueError):
+    """Invalid or incomplete zig-zag modal artifact."""
+
+
+def _zigzag_modal_envelope(spec):
+    """The revalidatable envelope projection of a validated declaration.
+
+    Normalization adds computed fields the envelope rejects (the
+    ply-summed ``thickness``, the defaulted loads block), so the manifest
+    stores the projection that revalidates through
+    :func:`validate_laminated_plate_zz_modal_model` and re-normalizes to
+    the identical declaration — the input hash is stable across the
+    round trip.
+    """
+    model = _plain({key: value for key, value in spec.model.items()
+                    if key != "thickness"})
+    return {
+        "schema_version": "1.16",
+        "problem_type": "laminated_plate_zz",
+        "units": spec.to_dict()["units"],
+        "model": model,
+        "supports": _plain(spec.supports),
+        "loads": {},
+        "analysis": {"type": "modal", "modes": spec.modes},
+    }
+
+
+def _zigzag_modal_payload(result):
+    """(manifest, arrays bytes) of one solved declaration."""
+    if result.model is None:
+        raise ZigZagModalArtifactError(
+            "the result does not carry a validated declaration "
+            "(internal-entry fixtures cannot be published)")
+    arrays = {
+        "eigenvalues": np.asarray(result.eigenvalues, dtype=float),
+        "omega_rad_s": np.asarray(result.omega_rad_s, dtype=float),
+        "frequencies_hz": np.asarray(result.frequencies_hz, dtype=float),
+        "modes": np.asarray(result.modes, dtype=float),
+        "residuals": np.asarray(result.residuals, dtype=float),
+    }
+    stream = BytesIO()
+    np.savez_compressed(stream, **arrays)
+    data = stream.getvalue()
+    manifest = {
+        "schema_version": "1.16",
+        "kind": "modal_result",
+        "model": _zigzag_modal_envelope(result.model),
+        "input_hash": result.input_hash,
+        "mode_count": result.mode_count,
+        "spurious_mode_count": result.spurious_mode_count,
+        "truncated": result.truncated,
+        "diagnostics": list(result.diagnostics),
+        "versions": dict(result.versions),
+        "dof_labels": list(result.dof_labels),
+        "arrays": {
+            name: {"shape": list(array.shape), "dtype": str(array.dtype)}
+            for name, array in arrays.items()
+        },
+        "arrays_sha256": sha256(data).hexdigest(),
+    }
+    return manifest, data
+
+
+def save_zigzag_modal_result(result, root, name):
+    """Create ``root/name`` and publish the zig-zag modal manifest last."""
+    if not isinstance(result, PlateZigZagModalResult):
+        raise TypeError("expected a PlateZigZagModalResult")
+    if (not isinstance(name, str) or not name or name in (".", "..")
+            or "/" in name or "\\" in name):
+        raise ZigZagModalArtifactError("invalid artifact name")
+    try:
+        root = Path(root).resolve(strict=True)
+        if not root.is_dir():
+            raise ZigZagModalArtifactError("artifact root must be a directory")
+        directory = root / name
+        directory.mkdir(mode=0o700)
+        manifest, data = _zigzag_modal_payload(result)
+        (directory / _ZIGZAG_MODAL_ARRAYS).write_bytes(data)
+        text = (json.dumps(manifest, allow_nan=False, indent=2)
+                + "\n").encode("utf-8")
+        if len(text) > _ZIGZAG_MODAL_JSON_LIMIT:
+            raise ZigZagModalArtifactError(
+                "zig-zag modal manifest exceeds 1 MiB")
+        (directory / _ZIGZAG_MODAL_MANIFEST).write_bytes(text)
+        return directory
+    except ZigZagModalArtifactError:
+        raise
+    except (OSError, ValueError) as error:
+        raise ZigZagModalArtifactError(
+            f"could not save zig-zag modal result: {error}") from error
+
+
+def _zigzag_modal_manifest(directory):
+    data = _read_regular(directory / _ZIGZAG_MODAL_MANIFEST,
+                         _ZIGZAG_MODAL_JSON_LIMIT)
+    try:
+        manifest = json.loads(
+            data.decode("utf-8"),
+            parse_constant=lambda value: (_ for _ in ()).throw(
+                ValueError(f"non-finite constant {value}")))
+    except (UnicodeError, ValueError) as error:
+        raise ZigZagModalArtifactError(
+            "invalid zig-zag modal manifest") from error
+    if (not isinstance(manifest, dict)
+            or manifest.get("schema_version") != "1.16"):
+        raise ZigZagModalArtifactError("unsupported zig-zag modal result schema")
+    required = ("schema_version", "kind", "model", "input_hash", "mode_count",
+                "spurious_mode_count", "truncated", "diagnostics", "versions",
+                "dof_labels", "arrays", "arrays_sha256")
+    if set(manifest) != set(required) or manifest.get("kind") != "modal_result":
+        raise ZigZagModalArtifactError("incomplete zig-zag modal manifest")
+    return manifest
+
+
+def _zigzag_modal_arrays(directory, manifest, labels):
+    count = manifest["mode_count"]
+    if type(count) is not int or not 0 <= count <= min(len(labels), 20):
+        raise ZigZagModalArtifactError("invalid mode count")
+    layout = {name: ((count,), "mode", "") for name in _ZIGZAG_MODAL_FIELDS}
+    layout["modes"] = ((len(labels), count), "dof", "")
+    expected = {name: {"shape": list(shape), "dtype": "float64"}
+                for name, (shape, _, _) in layout.items()}
+    if manifest["arrays"] != expected:
+        raise ZigZagModalArtifactError(
+            "zig-zag modal metadata does not match model-derived array shapes")
+    data = _read_regular(directory / _ZIGZAG_MODAL_ARRAYS,
+                         _ZIGZAG_MODAL_ARRAY_LIMIT)
+    if sha256(data).hexdigest() != manifest["arrays_sha256"]:
+        raise ZigZagModalArtifactError(
+            "array digest does not match the manifest")
+    budget = (len(labels) + 4) * count * 8 + len(layout) * (
+        10 + _HEADER_LIMIT)
+    arrays, _ = _read_arrays(data, layout, budget,
+                             allow_fortran=True, allow_big_endian=True)
+    if any(np.any(arrays[name] < 0)
+           for name in ("eigenvalues", "omega_rad_s", "frequencies_hz",
+                        "residuals")):
+        raise ZigZagModalArtifactError(
+            "modal eigenvalues, frequencies and residuals must be nonnegative")
+    return {name: array.astype(float, copy=False)
+            for name, array in arrays.items()}
+
+
+def load_zigzag_modal_result(directory):
+    """Load and validate a complete zig-zag modal artifact."""
+    directory = Path(directory)
+    try:
+        _require_directory(directory)
+        if any(entry.name not in {_ZIGZAG_MODAL_MANIFEST, _ZIGZAG_MODAL_ARRAYS}
+               for entry in directory.iterdir()):
+            raise ZigZagModalArtifactError(
+                "unexpected zig-zag modal artifact entries")
+        manifest = _zigzag_modal_manifest(directory)
+        spec = validate_laminated_plate_zz_modal_model(manifest["model"])
+        if manifest["input_hash"] != canonical_laminated_plate_zz_modal_input_hash(spec):
+            raise ZigZagModalArtifactError(
+                "input hash does not match the model")
+        parameters = spec.model
+        origin, e1, e2, e3 = _zigzag_orientation(parameters)
+        laminate = _laminate_from(parameters["material"])
+        layout = ZigZagLayout(lx=parameters["lx"], ly=parameters["ly"],
+                              nx=parameters["nx"], ny=parameters["ny"],
+                              thickness=laminate.thickness,
+                              ply_count=len(laminate.plies),
+                              origin=origin, e1=e1, e2=e2, e3=e3)
+        labels = layout.dof_labels()
+        if manifest["dof_labels"] != list(labels):
+            raise ZigZagModalArtifactError(
+                "DOF label order does not match the declared mesh")
+        arrays = _zigzag_modal_arrays(directory, manifest, labels)
+        versions = manifest["versions"]
+        if (not isinstance(versions, dict) or not versions
+                or not all(isinstance(key, str) and isinstance(value, str)
+                           for key, value in versions.items())):
+            raise ZigZagModalArtifactError("invalid version record")
+        diagnostics = manifest["diagnostics"]
+        if not isinstance(diagnostics, list) or not all(
+                isinstance(item, str) for item in diagnostics):
+            raise ZigZagModalArtifactError("invalid diagnostics")
+        if not isinstance(manifest["truncated"], bool):
+            raise ZigZagModalArtifactError("invalid truncation flag")
+        spurious = manifest["spurious_mode_count"]
+        if type(spurious) is not int or not 0 <= spurious <= layout.dof_count:
+            raise ZigZagModalArtifactError("invalid spurious-mode count")
+        result = PlateZigZagModalResult(
+            mesh=layout,
+            laminate=laminate,
+            ply_angles_deg=tuple(ply.angle_deg for ply in laminate.plies),
+            eigenvalues=arrays["eigenvalues"],
+            omega_rad_s=arrays["omega_rad_s"],
+            frequencies_hz=arrays["frequencies_hz"],
+            modes=arrays["modes"],
+            dof_labels=labels,
+            residuals=arrays["residuals"],
+            spurious_mode_count=spurious,
+            truncated=manifest["truncated"],
+            diagnostics=tuple(diagnostics),
+            versions=dict(versions),
+            input_hash=manifest["input_hash"],
+            model=spec,
+        )
+        return result
+    except ZigZagModalArtifactError:
+        raise
+    except (OSError, ValueError, SyntaxError, TypeError, KeyError,
+            RuntimeError, EOFError, BadZipFile, struct.error,
+            zlib.error) as error:
+        raise ZigZagModalArtifactError(
+            f"invalid zig-zag modal result artifact: {error}") from error

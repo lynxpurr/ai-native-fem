@@ -80,8 +80,9 @@ _CATALOGUE_ENTRIES = (
                    "unregistered (single open source)"),
     CatalogueEntry("nafems.p18-tnsb-r3.fv12", _P18, "3", "FV12",
                    "plate vibration", CaseStatus.UNSUPPORTED,
-                   "plate vibration is outside the released modal domain (planar "
-                   "truss/frame only)"),
+                   "plate vibration stays outside the released modal domain: the "
+                   "zig-zag family (schema 1.16) covers cross-ply laminated strip "
+                   "calibres, not this benchmark plate"),
     CatalogueEntry("nafems.p18-tnsb-r3.le2", _P18, "3", "LE2",
                    "curved shell", CaseStatus.UNSUPPORTED,
                    "curved shells exceed the released model domains; a simplified "
