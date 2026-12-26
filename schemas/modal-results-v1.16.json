@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/lynxpurr/ai-native-fem/develop/schemas/modal-results-v1.16.json",
+  "title": "ANF zig-zag modal result manifest 1.16",
+  "description": "Manifest for a schema 1.16 zig-zag modal result directory. The numeric arrays are stored in arrays.npz; runtime validation also checks finite values, shapes, the input hash and the array digest. The DOF labels are the full-layout ZigZagLayout strings (\"node3/uy1\", one string per row of the modes array, constrained rows included); spurious_mode_count is the leading ghost prefix of the ascending spectrum counted before the first returned physical mode.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "kind",
+    "model",
+    "input_hash",
+    "mode_count",
+    "spurious_mode_count",
+    "truncated",
+    "diagnostics",
+    "versions",
+    "dof_labels",
+    "arrays",
+    "arrays_sha256"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.16"
+    },
+    "kind": {
+      "const": "modal_result"
+    },
+    "model": {
+      "type": "object",
+      "description": "The normalized schema 1.4 model declaration."
+    },
+    "input_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "mode_count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 20
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "versions": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "minProperties": 1
+    },
+    "dof_labels": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^node[0-9]+/(ux[0-3]|cx[1-7]|uy[0-3]|cy[1-7]|w)$"
+      },
+      "description": "Full-layout DOF labels, one string per modes row."
+    },
+    "arrays": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "eigenvalues",
+        "omega_rad_s",
+        "frequencies_hz",
+        "modes",
+        "residuals"
+      ],
+      "properties": {
+        "eigenvalues": {
+          "$ref": "#/$defs/array"
+        },
+        "omega_rad_s": {
+          "$ref": "#/$defs/array"
+        },
+        "frequencies_hz": {
+          "$ref": "#/$defs/array"
+        },
+        "modes": {
+          "$ref": "#/$defs/array"
+        },
+        "residuals": {
+          "$ref": "#/$defs/array"
+        }
+      }
+    },
+    "arrays_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "spurious_mode_count": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Leading membrane ghost prefix of the ascending spectrum (mass-weighted w kinetic share below 0.05), counted before the first returned physical mode; ghosts are never returned."
+    }
+  },
+  "$defs": {
+    "array": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "shape",
+        "dtype"
+      ],
+      "properties": {
+        "shape": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "dtype": {
+          "const": "float64"
+        }
+      }
+    }
+  }
+}

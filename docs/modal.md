@@ -6,15 +6,26 @@ ANF solves the linear generalized eigenproblem
 K phi = lambda M phi,    lambda = omega^2
 ```
 
-for schema 1.4 planar `truss2d` and `frame2d` models. The solver uses consistent
-mass, removes fixed DOFs and calls the dense SciPy generalized eigensolver.
+for schema 1.4 planar `truss2d` and `frame2d` models, and for schema 1.16
+zig-zag laminated plates (`laminated_plate_zz`, see
+[zig-zag modal analysis](methods.md#zig-zag-modal-analysis)). Both solvers use
+consistent mass, remove fixed DOFs and call the dense SciPy generalized
+eigensolver.
 Install the `sparse` extra because the modal path uses SciPy:
 
 ```sh
 python -m pip install ".[sparse]"
 ```
 
-Modal analysis is a Python interface. The CLI and MCP do not expose it.
+Modal analysis is a Python interface. The CLI and MCP do not expose it. The
+schema 1.16 entry is `anf.zigzag.solve_laminated_plate_zigzag_modal`; its
+declaration carries a required per-ply `density`, no loads, and returns
+`PlateZigZagModalResult` with `spurious_mode_count` — the leading membrane
+ghost prefix of the ascending spectrum — alongside the physical modes.
+Schema 1.16 results serialize as `modal-results-v1.16` artifacts
+(`anf.zigzag.save_zigzag_modal_result` / `load_zigzag_modal_result`,
+manifest published last, arrays digest-checked, full-layout `"node3/uy1"`
+DOF labels); the 1.4 artifacts above keep their own contract.
 
 ## Model
 
@@ -129,7 +140,15 @@ static beam, plate and structure workflows.
 ## Limits
 
 The first modal release is linear, small-displacement, planar and dense. It does
-not include shear deformation, independent rotary inertia, 3D frames, plates,
-shells, solids, laminates, damping, time integration, buckling or nonlinear
-analysis. The 600-DOF cap keeps the dense eigensolver practical; a sparse path
-and plate mass matrices are separate designs.
+not include shear deformation, independent rotary inertia, 3D frames, shells,
+solids, damping, time integration, buckling or nonlinear analysis. The 600-DOF
+cap keeps the 1.4 dense eigensolver practical; a sparse path is a separate
+design. Plates enter through the zig-zag laminated family: schema 1.16 covers
+free vibrations of cross-ply zig-zag plates under the 2400-DOF family cap (the
+rotary inertia of the through-thickness expansion is part of the consistent
+mass, not an independent term). The 1.16 modal battery and its clean-room
+reference cover palindromic layups; asymmetric stacks are out of scope — their
+B-coupled membrane component cannot be isolated under pin mounts (a
+support-isolation limit of the eigenproblem, not a discretization defect).
+Buckling, harmonic response and mode-shape recovery fields of the zig-zag
+family are separate designs.

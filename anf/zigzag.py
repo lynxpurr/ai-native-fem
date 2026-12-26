@@ -33,11 +33,18 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from hashlib import sha256
+from io import BytesIO
+import json
 import math
+from pathlib import Path
+import struct
+from zipfile import BadZipFile
+import zlib
 
 import numpy as np
 
 from ._linear import MAX_RELATIVE_RESIDUAL, relative_residual
+from .artifacts import _HEADER_LIMIT, _read_arrays, _read_regular, _require_directory
 from .assembly import DenseAssembly
 from .fields import _scaled_residual, _stability_checked_solve, _versions
 from .laminates import Laminate, _laminate_from, ply_transverse_shear
@@ -46,7 +53,9 @@ from .model import (
     ModelValidationError,
     _zigzag_pattern_fixed,
     canonical_laminated_plate_zz_input_hash,
+    canonical_laminated_plate_zz_modal_input_hash,
     validate_laminated_plate_zz_model,
+    validate_laminated_plate_zz_modal_model,
 )
 from .structures import StructureSolveError
 from .verification import _json
@@ -54,8 +63,12 @@ from .verification import _json
 __all__ = [
     "ZigZagLayout",
     "PlateZigZagResult",
+    "PlateZigZagModalResult",
     "ZZField",
     "solve_laminated_plate_zigzag",
+    "solve_laminated_plate_zigzag_modal",
+    "save_zigzag_modal_result",
+    "load_zigzag_modal_result",
     "recover_zz_field",
     "transverse_shear_profile",
     "zigzag_element",
@@ -279,6 +292,54 @@ def zigzag_unit_load(width, height):
     entry equals ``width * height / 4`` in the interleaved layout.
     """
     return np.full(4, width * height / 4.0)
+
+
+def zigzag_element_mass(width, height, laminate, densities):
+    """Consistent mass element, the companion assembly of :func:`zigzag_element`.
+
+    The kinetic energy ``integral of rho_ply (u_x^2 + u_y^2 + w^2) dV``
+    puts ``rho * I_3`` on the displacement components — there are no
+    ux/uy/w cross terms — and the z-weighted basis products carry the
+    rotary inertia of the through-thickness expansion automatically (no
+    reduction, no lumping).  ``densities`` is one ``rho_ply`` per layer,
+    bottom to top.  The integration follows the stiffness exactly: 2x2
+    Gauss in-plane and 4-point Gauss per layer through the thickness on
+    the same measure, so the two assemblies share one skeleton.
+    """
+    ply_count = len(laminate.plies)
+    basis = zigzag_basis(ply_count, laminate.thickness)[0]
+    per_node = 2 * (ply_count + _GLOBAL_POWERS - 1) + 1
+    side = ply_count + _GLOBAL_POWERS - 1
+    size = 4 * per_node
+    mass = np.zeros((size, size))
+    xy_points, xy_weights = np.polynomial.legendre.leggauss(_XY_GAUSS)
+    z_points, z_weights = np.polynomial.legendre.leggauss(_Z_GAUSS)
+    for layer, (_, lower, upper) in enumerate(laminate.levels()):
+        span = (upper - lower) / 2.0
+        centre = (upper + lower) / 2.0
+        for zeta, weight_z in zip(z_points, z_weights):
+            z = centre + span * zeta
+            values = np.array([_poly_eval(basis[index].get(layer, np.zeros(0)), z)
+                               for index in range(side)])
+            products = np.outer(values, values)
+            for xi, weight_xi in zip(xy_points, xy_weights):
+                for eta, weight_eta in zip(xy_points, xy_weights):
+                    shape = (1.0 + _SIGNS_X * xi) * (1.0 + _SIGNS_Y * eta) / 4.0
+                    scale = densities[layer] * (
+                        weight_xi * weight_eta * width * height / 4.0
+                        * weight_z * span)
+                    pairs = scale * np.outer(shape, shape)
+                    for a in range(4):
+                        for b in range(4):
+                            block = pairs[a, b]
+                            xa, xb = a * per_node, b * per_node
+                            # ux and uy blocks share one z basis; the w pair
+                            # is constant through the thickness
+                            mass[xa:xa + side, xb:xb + side] += block * products
+                            mass[xa + side:xa + 2 * side,
+                                 xb + side:xb + 2 * side] += block * products
+                            mass[xa + 2 * side, xb + 2 * side] += block
+    return mass
 
 
 def transverse_shear_profile(layout, displacement, laminate, x, z_values):
@@ -766,3 +827,500 @@ def _solve_zigzag(parameters, supports, loads, *, sparse=None, input_hash=None):
         versions=_versions(),
         input_hash=input_hash or _normalized_hash(parameters, supports, loads),
     )
+
+
+class ZigZagModalSolveError(ArithmeticError):
+    """A stable machine diagnostic for a failed zig-zag modal solve.
+
+    The code vocabulary follows the schema 1.4 ``ModalSolveError`` family:
+    ``backend_unavailable``, ``modal_no_free_dofs``, ``modal_not_converged``
+    and ``unstable_or_ill_conditioned``.
+    """
+
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(message)
+
+
+@dataclass(frozen=True, slots=True)
+class PlateZigZagModalResult:
+    """Free-vibration result of a zig-zag laminated plate (schema 1.16).
+
+    ``modes`` holds mass-normalized mode shapes (``phi^T M phi = 1`` on the
+    free DOFs, zero rows on the constrained DOFs), one column per returned
+    physical mode with the sign convention of the 1.4 family (the largest
+    component in magnitude is positive).  ``dof_labels`` are the full-layout
+    :meth:`ZigZagLayout.dof_labels` strings, so every row of ``modes`` has a
+    label.  ``spurious_mode_count`` is the leading ghost prefix of the
+    ascending spectrum — membrane modes whose mass-weighted ``w`` kinetic
+    energy share is below 0.05, counted before the first returned physical
+    mode (a physical mode's share exceeds 0.9); intermediate shares are
+    neither returned nor counted.  ``truncated`` is defined on the physical
+    modes: True when fewer than the requested count were available.
+    ``residuals`` carries the per-mode generalized eigenpair residual
+    ``||K phi - lambda M phi|| / (||K phi|| + lambda ||M phi||)``.
+    ``model`` is the validated declaration of the public entry (None on
+    internal-entry fixtures, which carry hand-built normalized inputs);
+    :func:`save_zigzag_modal_result` requires it.  ``verification_status``
+    stays ``solved_unverified``.
+    """
+
+    mesh: ZigZagLayout
+    laminate: Laminate
+    ply_angles_deg: tuple
+    eigenvalues: np.ndarray
+    omega_rad_s: np.ndarray
+    frequencies_hz: np.ndarray
+    modes: np.ndarray
+    dof_labels: tuple
+    residuals: np.ndarray
+    spurious_mode_count: int
+    truncated: bool
+    diagnostics: tuple
+    versions: dict
+    input_hash: str
+    model: object = None
+    verification_status: str = "solved_unverified"
+
+    @property
+    def mode_count(self):
+        """Number of returned physical modes."""
+        return len(self.eigenvalues)
+
+    def __post_init__(self):
+        count = len(self.eigenvalues)
+        if self.modes.shape != (len(self.dof_labels), count):
+            raise ValueError("mode shape dimensions do not match the DOF labels")
+        if not all(len(values) == count for values in
+                   (self.omega_rad_s, self.frequencies_hz, self.residuals)):
+            raise ValueError("modal result arrays must have the same length")
+        if not all(np.isfinite(values).all() for values in
+                   (self.eigenvalues, self.omega_rad_s, self.frequencies_hz,
+                    self.modes, self.residuals)):
+            raise ValueError("modal result values must be finite")
+
+
+# Mass-weighted w kinetic energy share thresholds of the ghost classifier
+# (design record D45-4): a physical mode exceeds 0.9, the leading ghost
+# prefix sits below 0.05.
+_PHYSICAL_SHARE = 0.9
+_GHOST_SHARE = 0.05
+# Eigenpair residual gate (010 exact form).  Thin strips pencil-condition
+# the spectrum (lambda spans ~1e6); the battery measures <= 4.9e-8.
+_MODAL_RESIDUAL_LIMIT = 2e-7
+_MODAL_ORTHOGONALITY_LIMIT = 1e-8
+
+
+def solve_laminated_plate_zigzag_modal(model, count=None):
+    """Solve a schema 1.16 zig-zag laminated plate free-vibration declaration.
+
+    ``model`` is a validated declaration or a raw schema 1.16 document.
+    ``count`` (an integer from 1 to 20, default the declaration's ``modes``
+    value) is the number of physical modes returned.  The analysis is a
+    dense generalized eigenproblem on the constrained free DOFs; no
+    iterative solver is used.
+    """
+    spec = validate_laminated_plate_zz_modal_model(model)
+    result = _solve_zigzag_modal(
+        spec.model, spec.supports, spec.modes if count is None else count,
+        input_hash=canonical_laminated_plate_zz_modal_input_hash(spec))
+    object.__setattr__(result, "model", spec)
+    return result
+
+
+def _normalized_modal_hash(parameters, supports):
+    """SHA-256 of normalized inputs under the schema 1.16 projection."""
+    payload = {
+        "problem_type": "laminated_plate_zz",
+        "units": {"length": "m", "force": "N", "stress": "Pa"},
+        "model": _plain(parameters),
+        "supports": _plain(supports),
+        "analysis": {"type": "modal"},
+        "projection": "anf.laminated_plate_zz_modal.v1",
+    }
+    return sha256(_json(payload).encode("utf-8")).hexdigest()
+
+
+def _solve_zigzag_modal(parameters, supports, count, *, input_hash=None):
+    """Solve normalized zig-zag modal inputs; the public entry validates first.
+
+    Element-level fixtures that the schema 1.16 envelope rejects (a strip
+    with one element row on the corner mounts of the battery) reach the
+    solver through this entry with hand-built normalized inputs, exactly as
+    the schema 1.15 fixtures do.
+    """
+    if type(count) is not int or not 1 <= count <= 20:
+        raise ModelValidationError("/count", "invalid_value",
+                                   "expected an integer from 1 to 20")
+    nx, ny = parameters["nx"], parameters["ny"]
+    lx, ly = parameters["lx"], parameters["ly"]
+    width, height = lx / nx, ly / ny
+    laminate = _laminate_from(parameters["material"])
+    densities = tuple(ply["density"] for ply in parameters["material"]["plies"])
+    origin, e1, e2, e3 = _zigzag_orientation(parameters)
+    layout = ZigZagLayout(lx=lx, ly=ly, nx=nx, ny=ny,
+                          thickness=laminate.thickness,
+                          ply_count=len(laminate.plies),
+                          origin=origin, e1=e1, e2=e2, e3=e3)
+    element = zigzag_element(width, height, laminate)
+    mass_element = zigzag_element_mass(width, height, laminate, densities)
+    per_node = layout.per_node
+    side = layout.side
+    w_local = 2 * side
+    size = layout.dof_count
+    stiffness_assembly = DenseAssembly(size)
+    mass_assembly = DenseAssembly(size)
+    elements = layout.elements()
+    for nodes in elements:
+        dofs = np.array([per_node * node + k
+                         for node in nodes for k in range(per_node)])
+        stiffness_assembly.add(dofs, element)
+        mass_assembly.add(dofs, mass_element)
+    stiffness = stiffness_assembly.finish()
+    mass = mass_assembly.finish()
+
+    names = layout.dof_names()
+    fixed_pairs = ({} if supports.get("bending") is None else
+                   _zigzag_fixed(layout, supports["bending"],
+                                 supports["inplane_mount"]))
+    values = {per_node * node + names.index(name): 0.0
+              for node, name in fixed_pairs}
+    for key, row in supports["prescribed"].items():
+        node = int(key)
+        for name, value in row.items():
+            if value != 0.0:
+                raise ModelValidationError(
+                    f"/supports/prescribed/{key}/{name}", "unsupported_constraint",
+                    "modal supports must be zero displacements")
+            values[per_node * node + names.index(name)] = 0.0
+    fixed = np.array(sorted(values), dtype=int)
+    free = np.setdiff1d(np.arange(size), fixed)
+
+    try:
+        from scipy.linalg import eigh
+    except (ImportError, ModuleNotFoundError) as error:
+        raise ZigZagModalSolveError(
+            "backend_unavailable",
+            "zig-zag modal analysis requires the ai-native-fem[sparse] extra (SciPy)",
+        ) from error
+    if not free.size:
+        raise ZigZagModalSolveError("modal_no_free_dofs",
+                                    "the model has no free degrees of freedom")
+    stiffness_free = stiffness[np.ix_(free, free)]
+    mass_free = mass[np.ix_(free, free)]
+    try:
+        eigenvalues, vectors = eigh(stiffness_free, mass_free)
+    except np.linalg.LinAlgError as error:
+        raise ZigZagModalSolveError("modal_not_converged",
+                                    "generalized eigenproblem did not converge") from error
+    eigenvalues = np.real(eigenvalues)
+    vectors = np.real(vectors)
+    order = np.argsort(eigenvalues)
+    eigenvalues = eigenvalues[order]
+    vectors = vectors[:, order]
+
+    scale = max(float(np.max(np.abs(eigenvalues))), 1.0)
+    rigid_limit = 1e-10 * scale
+    if np.any(eigenvalues < -rigid_limit):
+        raise ZigZagModalSolveError("unstable_or_ill_conditioned",
+                                    "the generalized stiffness has a negative eigenvalue")
+    if np.any(np.abs(eigenvalues) <= rigid_limit):
+        raise ZigZagModalSolveError("unstable_or_ill_conditioned",
+                                    "a supported model has a zero-energy mode")
+
+    # Ghost classification on the mass-weighted w kinetic energy share
+    # phi^T M_ww phi / phi^T M phi: the leading < 0.05 prefix before the
+    # first physical mode counts into spurious_mode_count; the returned
+    # modes are the first `count` with a share above 0.9.
+    w_mask = np.array([int(dof % per_node == w_local) for dof in free],
+                      dtype=bool)
+    mass_ww = mass_free * np.outer(w_mask, w_mask)
+    spurious = 0
+    physical = []
+    for index in range(eigenvalues.size):
+        column = vectors[:, index]
+        share = float(column @ mass_ww @ column) / float(column @ mass_free @ column)
+        if share > _PHYSICAL_SHARE:
+            physical.append(index)
+            if len(physical) == count:
+                break
+        elif share < _GHOST_SHARE and not physical:
+            spurious += 1
+    truncated = len(physical) < count
+    eigenvalues = eigenvalues[physical]
+    vectors = vectors[:, physical]
+
+    residuals = []
+    for index in range(len(eigenvalues)):
+        stiffness_mode = stiffness_free @ vectors[:, index]
+        mass_mode = mass_free @ vectors[:, index]
+        denominator = (float(np.linalg.norm(stiffness_mode))
+                       + eigenvalues[index] * float(np.linalg.norm(mass_mode)))
+        residual = (float(np.linalg.norm(
+            stiffness_mode - eigenvalues[index] * mass_mode)) / denominator
+            if denominator else 0.0)
+        residuals.append(residual)
+        if residual > _MODAL_RESIDUAL_LIMIT:
+            raise ZigZagModalSolveError(
+                "modal_not_converged",
+                "one or more eigenpairs exceed the relative residual gate")
+    residuals = np.asarray(residuals)
+    for index in range(len(eigenvalues)):
+        largest = int(np.argmax(np.abs(vectors[:, index])))
+        if vectors[largest, index] < 0:
+            vectors[:, index] *= -1
+    orthogonality = vectors.T @ mass_free @ vectors - np.eye(len(eigenvalues))
+    if eigenvalues.size and np.max(np.abs(orthogonality)) > _MODAL_ORTHOGONALITY_LIMIT:
+        raise ZigZagModalSolveError("modal_not_converged",
+                                    "mode shapes are not mass-normalized")
+
+    omega = np.sqrt(np.maximum(eigenvalues, 0.0))
+    modes = np.zeros((size, len(eigenvalues)))
+    modes[free, :] = vectors
+    for array in (eigenvalues, omega, modes, residuals):
+        array.setflags(write=False)
+
+    return PlateZigZagModalResult(
+        mesh=layout,
+        laminate=laminate,
+        ply_angles_deg=tuple(ply.angle_deg for ply in laminate.plies),
+        eigenvalues=eigenvalues,
+        omega_rad_s=omega,
+        frequencies_hz=omega / (2.0 * math.pi),
+        modes=modes,
+        dof_labels=layout.dof_labels(),
+        residuals=residuals,
+        spurious_mode_count=spurious,
+        truncated=truncated,
+        diagnostics=("modal_truncated",) if truncated else (),
+        versions=_versions(),
+        input_hash=input_hash or _normalized_modal_hash(parameters, supports),
+    )
+
+
+# --- versioned modal result artifacts (schema 1.16, kind modal_result) ------
+#
+# The serialization follows the schema 1.4 modal artifact contract (the
+# family-module placement is the D45 round-3 pin: the artifact code rides
+# with anf/zigzag.py, not the top-level anf/artifacts.py): a directory of
+# manifest.json (published last) and arrays.npz, the manifest carrying the
+# twelve frozen fields with the zig-zag full-layout DOF labels as single
+# ``"node3/uy1"`` strings, the reader pinning schema_version "1.16".
+
+_ZIGZAG_MODAL_JSON_LIMIT = 1024 * 1024
+_ZIGZAG_MODAL_ARRAY_LIMIT = 1024 * 1024
+_ZIGZAG_MODAL_MANIFEST = "manifest.json"
+_ZIGZAG_MODAL_ARRAYS = "arrays.npz"
+_ZIGZAG_MODAL_FIELDS = ("eigenvalues", "omega_rad_s", "frequencies_hz",
+                        "modes", "residuals")
+
+
+class ZigZagModalArtifactError(ValueError):
+    """Invalid or incomplete zig-zag modal artifact."""
+
+
+def _zigzag_modal_envelope(spec):
+    """The revalidatable envelope projection of a validated declaration.
+
+    Normalization adds computed fields the envelope rejects (the
+    ply-summed ``thickness``, the defaulted loads block), so the manifest
+    stores the projection that revalidates through
+    :func:`validate_laminated_plate_zz_modal_model` and re-normalizes to
+    the identical declaration — the input hash is stable across the
+    round trip.
+    """
+    model = _plain({key: value for key, value in spec.model.items()
+                    if key != "thickness"})
+    return {
+        "schema_version": "1.16",
+        "problem_type": "laminated_plate_zz",
+        "units": spec.to_dict()["units"],
+        "model": model,
+        "supports": _plain(spec.supports),
+        "loads": {},
+        "analysis": {"type": "modal", "modes": spec.modes},
+    }
+
+
+def _zigzag_modal_payload(result):
+    """(manifest, arrays bytes) of one solved declaration."""
+    if result.model is None:
+        raise ZigZagModalArtifactError(
+            "the result does not carry a validated declaration "
+            "(internal-entry fixtures cannot be published)")
+    arrays = {
+        "eigenvalues": np.asarray(result.eigenvalues, dtype=float),
+        "omega_rad_s": np.asarray(result.omega_rad_s, dtype=float),
+        "frequencies_hz": np.asarray(result.frequencies_hz, dtype=float),
+        "modes": np.asarray(result.modes, dtype=float),
+        "residuals": np.asarray(result.residuals, dtype=float),
+    }
+    stream = BytesIO()
+    np.savez_compressed(stream, **arrays)
+    data = stream.getvalue()
+    manifest = {
+        "schema_version": "1.16",
+        "kind": "modal_result",
+        "model": _zigzag_modal_envelope(result.model),
+        "input_hash": result.input_hash,
+        "mode_count": result.mode_count,
+        "spurious_mode_count": result.spurious_mode_count,
+        "truncated": result.truncated,
+        "diagnostics": list(result.diagnostics),
+        "versions": dict(result.versions),
+        "dof_labels": list(result.dof_labels),
+        "arrays": {
+            name: {"shape": list(array.shape), "dtype": str(array.dtype)}
+            for name, array in arrays.items()
+        },
+        "arrays_sha256": sha256(data).hexdigest(),
+    }
+    return manifest, data
+
+
+def save_zigzag_modal_result(result, root, name):
+    """Create ``root/name`` and publish the zig-zag modal manifest last."""
+    if not isinstance(result, PlateZigZagModalResult):
+        raise TypeError("expected a PlateZigZagModalResult")
+    if (not isinstance(name, str) or not name or name in (".", "..")
+            or "/" in name or "\\" in name):
+        raise ZigZagModalArtifactError("invalid artifact name")
+    try:
+        root = Path(root).resolve(strict=True)
+        if not root.is_dir():
+            raise ZigZagModalArtifactError("artifact root must be a directory")
+        directory = root / name
+        directory.mkdir(mode=0o700)
+        manifest, data = _zigzag_modal_payload(result)
+        (directory / _ZIGZAG_MODAL_ARRAYS).write_bytes(data)
+        text = (json.dumps(manifest, allow_nan=False, indent=2)
+                + "\n").encode("utf-8")
+        if len(text) > _ZIGZAG_MODAL_JSON_LIMIT:
+            raise ZigZagModalArtifactError(
+                "zig-zag modal manifest exceeds 1 MiB")
+        (directory / _ZIGZAG_MODAL_MANIFEST).write_bytes(text)
+        return directory
+    except ZigZagModalArtifactError:
+        raise
+    except (OSError, ValueError) as error:
+        raise ZigZagModalArtifactError(
+            f"could not save zig-zag modal result: {error}") from error
+
+
+def _zigzag_modal_manifest(directory):
+    data = _read_regular(directory / _ZIGZAG_MODAL_MANIFEST,
+                         _ZIGZAG_MODAL_JSON_LIMIT)
+    try:
+        manifest = json.loads(
+            data.decode("utf-8"),
+            parse_constant=lambda value: (_ for _ in ()).throw(
+                ValueError(f"non-finite constant {value}")))
+    except (UnicodeError, ValueError) as error:
+        raise ZigZagModalArtifactError(
+            "invalid zig-zag modal manifest") from error
+    if (not isinstance(manifest, dict)
+            or manifest.get("schema_version") != "1.16"):
+        raise ZigZagModalArtifactError("unsupported zig-zag modal result schema")
+    required = ("schema_version", "kind", "model", "input_hash", "mode_count",
+                "spurious_mode_count", "truncated", "diagnostics", "versions",
+                "dof_labels", "arrays", "arrays_sha256")
+    if set(manifest) != set(required) or manifest.get("kind") != "modal_result":
+        raise ZigZagModalArtifactError("incomplete zig-zag modal manifest")
+    return manifest
+
+
+def _zigzag_modal_arrays(directory, manifest, labels):
+    count = manifest["mode_count"]
+    if type(count) is not int or not 0 <= count <= min(len(labels), 20):
+        raise ZigZagModalArtifactError("invalid mode count")
+    layout = {name: ((count,), "mode", "") for name in _ZIGZAG_MODAL_FIELDS}
+    layout["modes"] = ((len(labels), count), "dof", "")
+    expected = {name: {"shape": list(shape), "dtype": "float64"}
+                for name, (shape, _, _) in layout.items()}
+    if manifest["arrays"] != expected:
+        raise ZigZagModalArtifactError(
+            "zig-zag modal metadata does not match model-derived array shapes")
+    data = _read_regular(directory / _ZIGZAG_MODAL_ARRAYS,
+                         _ZIGZAG_MODAL_ARRAY_LIMIT)
+    if sha256(data).hexdigest() != manifest["arrays_sha256"]:
+        raise ZigZagModalArtifactError(
+            "array digest does not match the manifest")
+    budget = (len(labels) + 4) * count * 8 + len(layout) * (
+        10 + _HEADER_LIMIT)
+    arrays, _ = _read_arrays(data, layout, budget,
+                             allow_fortran=True, allow_big_endian=True)
+    if any(np.any(arrays[name] < 0)
+           for name in ("eigenvalues", "omega_rad_s", "frequencies_hz",
+                        "residuals")):
+        raise ZigZagModalArtifactError(
+            "modal eigenvalues, frequencies and residuals must be nonnegative")
+    return {name: array.astype(float, copy=False)
+            for name, array in arrays.items()}
+
+
+def load_zigzag_modal_result(directory):
+    """Load and validate a complete zig-zag modal artifact."""
+    directory = Path(directory)
+    try:
+        _require_directory(directory)
+        if any(entry.name not in {_ZIGZAG_MODAL_MANIFEST, _ZIGZAG_MODAL_ARRAYS}
+               for entry in directory.iterdir()):
+            raise ZigZagModalArtifactError(
+                "unexpected zig-zag modal artifact entries")
+        manifest = _zigzag_modal_manifest(directory)
+        spec = validate_laminated_plate_zz_modal_model(manifest["model"])
+        if manifest["input_hash"] != canonical_laminated_plate_zz_modal_input_hash(spec):
+            raise ZigZagModalArtifactError(
+                "input hash does not match the model")
+        parameters = spec.model
+        origin, e1, e2, e3 = _zigzag_orientation(parameters)
+        laminate = _laminate_from(parameters["material"])
+        layout = ZigZagLayout(lx=parameters["lx"], ly=parameters["ly"],
+                              nx=parameters["nx"], ny=parameters["ny"],
+                              thickness=laminate.thickness,
+                              ply_count=len(laminate.plies),
+                              origin=origin, e1=e1, e2=e2, e3=e3)
+        labels = layout.dof_labels()
+        if manifest["dof_labels"] != list(labels):
+            raise ZigZagModalArtifactError(
+                "DOF label order does not match the declared mesh")
+        arrays = _zigzag_modal_arrays(directory, manifest, labels)
+        versions = manifest["versions"]
+        if (not isinstance(versions, dict) or not versions
+                or not all(isinstance(key, str) and isinstance(value, str)
+                           for key, value in versions.items())):
+            raise ZigZagModalArtifactError("invalid version record")
+        diagnostics = manifest["diagnostics"]
+        if not isinstance(diagnostics, list) or not all(
+                isinstance(item, str) for item in diagnostics):
+            raise ZigZagModalArtifactError("invalid diagnostics")
+        if not isinstance(manifest["truncated"], bool):
+            raise ZigZagModalArtifactError("invalid truncation flag")
+        spurious = manifest["spurious_mode_count"]
+        if type(spurious) is not int or not 0 <= spurious <= layout.dof_count:
+            raise ZigZagModalArtifactError("invalid spurious-mode count")
+        result = PlateZigZagModalResult(
+            mesh=layout,
+            laminate=laminate,
+            ply_angles_deg=tuple(ply.angle_deg for ply in laminate.plies),
+            eigenvalues=arrays["eigenvalues"],
+            omega_rad_s=arrays["omega_rad_s"],
+            frequencies_hz=arrays["frequencies_hz"],
+            modes=arrays["modes"],
+            dof_labels=labels,
+            residuals=arrays["residuals"],
+            spurious_mode_count=spurious,
+            truncated=manifest["truncated"],
+            diagnostics=tuple(diagnostics),
+            versions=dict(versions),
+            input_hash=manifest["input_hash"],
+            model=spec,
+        )
+        return result
+    except ZigZagModalArtifactError:
+        raise
+    except (OSError, ValueError, SyntaxError, TypeError, KeyError,
+            RuntimeError, EOFError, BadZipFile, struct.error,
+            zlib.error) as error:
+        raise ZigZagModalArtifactError(
+            f"invalid zig-zag modal result artifact: {error}") from error

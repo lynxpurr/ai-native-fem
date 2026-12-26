@@ -15,6 +15,7 @@ include schemas/model-v1.1.json schemas/result-v1.1.json
 include schemas/model-v1.2.json schemas/load-case-results-v1.2.json
 include schemas/model-v1.3.json schemas/load-case-results-v1.3.json
 include schemas/model-v1.4.json schemas/modal-results-v1.4.json
+include schemas/modal-results-v1.16.json
 include schemas/model-v1.5.json schemas/harmonic-results-v1.5.json schemas/transient-results-v1.5.json
 include schemas/model-v1.6.json
 include schemas/model-v1.7.json
@@ -23,4 +24,5 @@ include schemas/model-v1.9.json
 include schemas/model-v1.10.json
 include schemas/model-v1.11.json
 include schemas/model-v1.15.json
+include schemas/model-v1.16.json
 recursive-include scripts *.py

@@ -192,6 +192,25 @@ transverse shear and is returned in memory, not an artifact;
 `anf.zigzag.recover_zz_field` returns the `ZZField` through-thickness
 profiles of a solve (also in memory).
 
+Schema 1.16 adds the free-vibration `laminated_plate_zz` declarations; use
+`anf.model.validate_laminated_plate_zz_modal_model` and
+`anf.zigzag.solve_laminated_plate_zigzag_modal`. The model block is the
+1.15 envelope with one required addition: every ply states its `density`
+in kg/m^3 (a modal declaration carries mass). The analysis block is
+`{"type": "modal", "modes": n}` with `n` from 1 to 20 (default 6); the
+loads block is empty (the 1.4 precedent) and every prescribed support
+value must be zero (the 1.6 precedent). The solve returns the in-memory
+`PlateZigZagModalResult` — mass-normalized physical modes over the
+full-layout DOF labels (`"node3/uy1"`), frequencies, per-mode eigenpair
+residuals and `spurious_mode_count`, the leading ghost prefix of the
+ascending spectrum (membrane modes whose mass-weighted `w` kinetic share
+is below 0.05, counted before the first returned mode). The result
+serializes as a versioned `modal-results-v1.16` artifact directory —
+`anf.zigzag.save_zigzag_modal_result` publishes the manifest last and
+`anf.zigzag.load_zigzag_modal_result` revalidates the declaration, the
+input hash, the DOF label order, the array shapes and the array digest;
+no CLI or MCP surface ships with this schema.
+
 The reader checks model-derived array names, shapes, units and positions,
 then compares member lengths and NPY headers before loading numeric data.
 Arrays use C-order little-endian float64 in NPY 1.0 members of a single-volume
