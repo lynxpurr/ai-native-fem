@@ -55,6 +55,7 @@ _ZIGZAG_PLY_CAP = 8
 _ZIGZAG_DOF_LIMIT = 2400
 _ZIGZAG_PROJECTION = "anf.laminated_plate_zz.v1"
 _ZIGZAG_MODAL_PROJECTION = "anf.laminated_plate_zz_modal.v1"
+_ZIGZAG_BUCKLING_PROJECTION = "anf.laminated_plate_zz_buckling.v1"
 
 
 class ModelValidationError(ValueError):
@@ -1133,6 +1134,59 @@ def _zigzag_modal(parameters, supports, loads):
     return parameters, loads, supports
 
 
+def _zigzag_buckling(parameters, supports, loads):
+    """Validate a schema 1.17 zig-zag buckling declaration.
+
+    The model block is the 1.15 envelope (buckling carries no mass, so no
+    per-ply density); the loads block carries the in-plane compressive
+    line load ``compression_nx`` (N/m, compression positive) and nothing
+    else; every prescribed support value must be zero (the 1.6 precedent).
+    ``nx >= 2`` ``ny >= 1`` keep the strip calibre legal; the 2400-DOF mesh
+    cap of the 1.15 family applies unchanged.  The pre-buckling idealization
+    (the y-symmetric uniform membrane state, uy == 0) and the uy-free
+    buckling eigenproblem are solver semantics, not declaration rules.
+    """
+    parameters = _fields(parameters, "/model",
+                         ("lx", "ly", "nx", "ny", "material"),
+                         {"orientation": None})
+    for name in ("lx", "ly"):
+        parameters[name] = _positive(parameters[name], f"/model/{name}")
+    parameters["nx"] = _count(parameters["nx"], "/model/nx", 2,
+                              _FLAT_NODE_LIMIT - 1)
+    parameters["ny"] = _count(parameters["ny"], "/model/ny", 1,
+                              _FLAT_NODE_LIMIT - 1)
+    parameters["material"] = _zigzag_material(parameters["material"],
+                                               "/model/material")
+    ply_count = len(parameters["material"]["plies"])
+    per_node = 2 * ply_count + 7
+    nodes = (parameters["nx"] + 1) * (parameters["ny"] + 1)
+    if per_node * nodes > _ZIGZAG_DOF_LIMIT:
+        raise ModelValidationError("/model", "size_limit",
+                                   "zig-zag plate meshes are limited to "
+                                   f"{_ZIGZAG_DOF_LIMIT} DOFs")
+    parameters["thickness"] = sum(ply["thickness"]
+                                  for ply in parameters["material"]["plies"])
+    if parameters["orientation"] is not None:
+        parameters["orientation"] = _flat_field_orientation(
+            parameters["orientation"], "/model/orientation")
+        if parameters["orientation"]["e3"][2] < 0.0:
+            raise ModelValidationError(
+                "/model/orientation/e2", "invalid_value",
+                "orientation must be right-handed: plies stack bottom-to-top "
+                "along e3 = e1 x e2 and a left-handed basis is rejected")
+    loads = _fields(loads, "/loads", ("compression_nx",))
+    compression = _positive(loads["compression_nx"], "/loads/compression_nx")
+    supports, _ = _zigzag_supports_loads(
+        supports, {}, nodes, ply_count, parameters["nx"], parameters["ny"])
+    for key, row in supports["prescribed"].items():
+        for name, value in row.items():
+            if value != 0.0:
+                raise ModelValidationError(
+                    f"/supports/prescribed/{key}/{name}", "unsupported_constraint",
+                    "buckling supports must be zero displacements")
+    return parameters, {"compression_nx": compression}, supports
+
+
 def _frame3d_section(value, path):
     row = _fields(value, path, ("area", "iy", "iz", "j", "ip"))
     return {name: _positive(row[name], _pointer(path, name))
@@ -1429,7 +1483,7 @@ class ModelSpec:
         supports_block = None
         if isinstance(doc, Mapping) and "supports" in doc:
             declared = doc.get("schema_version")
-            if declared in ("1.8", "1.9", "1.10", "1.11", "1.15", "1.16"):
+            if declared in ("1.8", "1.9", "1.10", "1.11", "1.15", "1.16", "1.17"):
                 supports_block = doc["supports"]
                 doc = {key: value for key, value in doc.items() if key != "supports"}
             elif declared is not None:
@@ -1454,6 +1508,8 @@ class ModelSpec:
             kinds = (_ZIGZAG,)
         elif version == "1.16":
             kinds = (_ZIGZAG,)
+        elif version == "1.17":
+            kinds = (_ZIGZAG,)
         kind = _choice(doc["problem_type"], "/problem_type", kinds, "unsupported_problem")
         units = _fields(doc["units"], "/units", _SI)
         for name, expected in _SI.items():
@@ -1475,6 +1531,10 @@ class ModelSpec:
             analysis = _fields(doc["analysis"], "/analysis", ("type",), {"modes": 6})
             _choice(analysis["type"], "/analysis/type", ("modal",), "unsupported_analysis")
             analysis_type, modes = "modal", _count(analysis["modes"], "/analysis/modes", 1, 20)
+        elif version == "1.17":
+            analysis = _fields(doc["analysis"], "/analysis", ("type",), {"modes": 3})
+            _choice(analysis["type"], "/analysis/type", (_BUCKLING,), "unsupported_analysis")
+            analysis_type, modes = _BUCKLING, _count(analysis["modes"], "/analysis/modes", 1, 20)
         else:
             analysis = _fields(doc["analysis"], "/analysis", ("type",))
             _choice(analysis["type"], "/analysis/type", ("static",), "unsupported_analysis")
@@ -1500,7 +1560,8 @@ class ModelSpec:
         elif kind == _ZIGZAG:
             if supports_block is None:
                 raise ModelValidationError("/supports", "missing_field", "field is required")
-            validator = _zigzag_modal if version == "1.16" else _zigzag
+            validator = (_zigzag_modal if version == "1.16" else
+                         _zigzag_buckling if version == "1.17" else _zigzag)
             model, loads, supports = validator(doc["model"], supports_block, doc["loads"])
         elif kind == _SPATIAL:
             model, loads, mesh = _frame3d(doc["model"], doc["loads"])
@@ -1729,4 +1790,22 @@ def canonical_laminated_plate_zz_modal_input_hash(model):
     payload = validated.to_dict()
     del payload["schema_version"]
     payload["projection"] = _ZIGZAG_MODAL_PROJECTION
+    return sha256(_json(payload).encode("utf-8")).hexdigest()
+
+
+def validate_laminated_plate_zz_buckling_model(doc):
+    """Validate a schema 1.17 zig-zag buckling declaration without solving."""
+    return _validate_model(doc, ("1.17",))
+
+
+def canonical_laminated_plate_zz_buckling_input_hash(model):
+    """Return the SHA-256 for a validated schema 1.17 zig-zag buckling declaration.
+
+    The projection excludes solving options: the returned mode count does
+    not change the hash.
+    """
+    validated = _validate_model(model, ("1.17",))
+    payload = validated.to_dict()
+    del payload["schema_version"]
+    payload["projection"] = _ZIGZAG_BUCKLING_PROJECTION
     return sha256(_json(payload).encode("utf-8")).hexdigest()
