@@ -1344,7 +1344,12 @@ def load_zigzag_modal_result(directory):
 # general-plate physics path (design record D47-4).  The error family
 # follows the schema 1.6 chassis (:mod:`anf.stability`) codes; the
 # classifier (ghost filter, y symmetry, half-wave count) maps the
-# ascending buckling spectrum onto the m = 1..modes of the battery.
+# ascending buckling spectrum onto the m = 1..modes of the battery.  The
+# classifier is the strip calibre: it reads the j = 0 and j = ny w rows,
+# which every schema bending rule pins, so a declaration returns the
+# honest empty-truncated result (``buckling_unclassifiable_modes`` when
+# bending-dominated modes are present) and the classified capability is
+# the battery's, through the internal entry.
 
 
 # Classifier thresholds of the buckling battery (design record D47-4): the
@@ -1445,7 +1450,12 @@ class PlateZigZagBucklingResult:
     ascending buckling spectrum (w-amplitude share below 0.2, counted
     before the first classified mode -- the buckling form of the 032
     prefix semantics); ``truncated`` is True when not every
-    ``m = 1..modes`` was classified.  ``residuals`` carries the per-mode
+    ``m = 1..modes`` was classified.  ``diagnostics`` carries
+    ``buckling_truncated`` then, when modes above the ghost share were
+    skipped because the classifier's ``j = 0`` / ``j = ny`` rows carry no
+    free w (every schema 1.17 bending rule pins the boundary w ring, so a
+    declaration never classifies), ``buckling_unclassifiable_modes``.
+    ``residuals`` carries the per-mode
     generalized eigenpair residual
     ``||K phi - lambda G phi|| / (||K phi|| + lambda ||G phi||)``.
     ``prebuckling_ply_stresses`` is the per-element per-ply ``sigma_x0``
@@ -1761,13 +1771,18 @@ def _solve_zigzag_buckling(parameters, supports, loads, modes,
     # bottom row assigns m.  The first mode classified for one m is its
     # smallest load (the spectrum is scanned by descending mu = ascending
     # load).  Modes below the mu floor carry no geometric work and stop
-    # the scan.
+    # the scan.  The classifier is the strip calibre: it reads the j = 0
+    # and j = ny rows, and a row without free w (every schema bending rule
+    # pins the boundary w ring) or a uniform row has neither a correlation
+    # nor a half-wave structure -- such a mode is skipped and counted, never
+    # labelled from a zero profile (whose half-wave count is one by default).
     w_mask = np.array([dof % per_node == w_local for dof in free], dtype=bool)
     bottom = np.array([per_node * node + w_local
                        for node in range(nx + 1)], dtype=int)
     top = np.array([per_node * (ny * (nx + 1) + node) + w_local
                     for node in range(nx + 1)], dtype=int)
     spurious = 0
+    unclassifiable = 0
     classified = {}
     for index in range(eigenvalues.size):
         mu = float(eigenvalues[index])
@@ -1782,16 +1797,25 @@ def _solve_zigzag_buckling(parameters, supports, loads, modes,
             continue
         vector = np.zeros(size)
         vector[free] = column
-        correlation = np.corrcoef(vector[bottom], vector[top])[0, 1]
+        bottom_profile = vector[bottom]
+        top_profile = vector[top]
+        if (float(np.ptp(bottom_profile)) == 0.0
+                or float(np.ptp(top_profile)) == 0.0):
+            unclassifiable += 1
+            continue
+        correlation = np.corrcoef(bottom_profile, top_profile)[0, 1]
         if correlation < _BUCKLING_SYMMETRY_CORRELATION:
             continue
-        half_waves = _zigzag_half_waves(vector[bottom])
+        half_waves = _zigzag_half_waves(bottom_profile)
         if half_waves not in classified:
             classified[half_waves] = (mu, column)
         if len(classified) >= modes and all(
                 m in classified for m in range(1, modes + 1)):
             break
     truncated = not all(m in classified for m in range(1, modes + 1))
+    diagnostics = ["buckling_truncated"] if truncated else []
+    if unclassifiable:
+        diagnostics.append("buckling_unclassifiable_modes")
     ordered = sorted(classified)
     critical = np.array([loads["compression_nx"] / classified[m][0]
                          for m in ordered])
@@ -1834,7 +1858,7 @@ def _solve_zigzag_buckling(parameters, supports, loads, modes,
         truncated=truncated,
         preload_residual=preload_residual,
         prebuckling_ply_stresses=prebuckling,
-        diagnostics=("buckling_truncated",) if truncated else (),
+        diagnostics=tuple(diagnostics),
         versions=_versions(),
         input_hash=input_hash or _normalized_buckling_hash(
             parameters, supports, loads),
