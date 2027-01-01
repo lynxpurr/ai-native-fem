@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import json
 import math
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -2393,7 +2394,11 @@ def test_buckling_envelope_round_trip_and_contract():
     w-amplitude share stays below 0.2 -- the 032 overconstrained
     precedent).  The battery cells carry the classified capability;
     this face pins the declaration contract, the pre-buckling leg and
-    the empty-truncated result semantics.
+    the empty-truncated result semantics.  On larger plates bending-
+    dominated modes do exceed the share; they are skipped as
+    unclassifiable (the declaration-face fix tests below), so the face
+    stays empty by construction -- the share measurement of this one
+    model is not the reason.
     """
     pytest.importorskip("scipy.linalg")
     document = _buckling_document()
@@ -2541,3 +2546,123 @@ def test_buckling_schema_file_shape():
     assert loads["required"] == ["compression_nx"]
     assert loads["properties"]["compression_nx"]["exclusiveMinimum"] == 0
     assert loads["additionalProperties"] is False
+    # the declaration-face fix: the published enums are the accepted set
+    supports = schema["properties"]["supports"]["properties"]
+    assert supports["bending"]["enum"] == ["hard_simply_supported"]
+    assert supports["inplane_mount"]["enum"] == ["minimal", "prescribed_only"]
+    assert "ux0 may be fixed on the x = 0 column only" in schema["description"]
+
+
+# --- ANF-033 declaration-face fix: the classifier rows and the load path ---
+#
+# Two gaps of the first cut (public #144), found while preparing PR C:
+# the classifier read the j = 0 / j = ny w rows, which every schema bending
+# rule pins, and the force-controlled end loads can land on fixed DOFs.
+
+def test_buckling_pattern_mounted_bending_modes_are_not_mislabelled():
+    """A pattern-mounted plate with bending-dominated modes classifies nothing.
+
+    This 6x4 plate (a/h = 4) carries modes above the 0.2 w share.  The first
+    cut ran ``np.corrcoef`` on the two pinned zero rows (NaN, with the
+    RuntimeWarning leaking), ``NaN < 0.8`` is False, and the half-wave count
+    of a zero row is one by default -- so every such mode became ``m = 1``:
+    the solve returned ``mode_count = 1, half_waves = (1,), truncated`` with
+    the label read off a zero profile (measured before the fix: N_cr 0.3202
+    reported as the only m = 1).  The classifier is the strip calibre; the
+    honest result on a declaration is the empty-truncated one, with the
+    ``buckling_unclassifiable_modes`` diagnostic saying that bending modes
+    were present and could not be labelled.
+    """
+    pytest.importorskip("scipy.linalg")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        result = solve_laminated_plate_zigzag_buckling(_buckling_document(
+            model={"lx": 4.0, "ly": 4.0, "nx": 6, "ny": 4,
+                   "material": _battery_material(LAYUPS["0100"])}))
+    assert result.mode_count == 0
+    assert result.half_waves == ()
+    assert result.truncated is True
+    assert result.diagnostics == ("buckling_truncated",
+                                  "buckling_unclassifiable_modes")
+    assert result.critical_loads.shape == (0,)
+    assert result.modes.shape == (len(result.dof_labels), 0)
+    assert result.residuals.shape == (0,)
+    # the pre-buckling leg still runs and closes on this face
+    assert result.preload_residual <= 1e-8
+    assert np.isfinite(result.prebuckling_ply_stresses).all()
+
+
+def test_buckling_half_wave_count_of_a_zero_row_is_one_by_default():
+    """Why the classifier guards the rows before counting half-waves.
+
+    A row profile counts its sign changes above 0.05 of its own maximum;
+    an all-zero row has none and returns one -- a pinned row would label
+    every mode ``m = 1``.  The guard's discriminator is the zero range.
+    """
+    assert _zigzag_half_waves(np.sin(np.linspace(0.0, math.pi, 9))) == 1
+    assert _zigzag_half_waves(np.sin(np.linspace(0.0, 2.0 * math.pi, 9))) == 2
+    zero = np.zeros(9)
+    assert _zigzag_half_waves(zero) == 1
+    assert float(np.ptp(zero)) == 0.0
+
+
+def test_buckling_rejects_supports_that_block_the_compression():
+    """``ux0`` may be fixed on the x = 0 column only (the load path of 1.17).
+
+    ``compression_nx`` enters as end-line loads on the ux basis of the
+    ``x = lx`` column and the pre-buckling state is ``u_x = eps_0 x``: a
+    fixed ``ux0`` anywhere off ``x = 0`` turns part of the declared
+    compression into a reaction (measured before the fix on a simply
+    supported 10x10 plate: ``edge_fixed`` left sigma_0 26% off the uniform
+    state and reported N_cr 10.7% high; ``clamped`` dropped the whole load).
+    """
+    base = {"bending": "hard_simply_supported", "inplane_mount": "minimal"}
+    # the 8x2 contract model: node = j * 9 + i, so 8 and 17 are the loaded
+    # column (i = nx) and 10 is an interior node (i = 2)
+    for supports, path in (
+            ({"bending": "clamped", "inplane_mount": "minimal"},
+             "/supports/bending"),
+            ({"bending": "hard_simply_supported", "inplane_mount": "edge_fixed"},
+             "/supports/inplane_mount"),
+            ({**base, "prescribed": {"8": {"ux0": 0.0}}},
+             "/supports/prescribed/8/ux0"),
+            ({**base, "prescribed": {"17": {"ux0": 0.0}}},
+             "/supports/prescribed/17/ux0"),
+            ({**base, "prescribed": {"10": {"ux0": 0.0}}},
+             "/supports/prescribed/10/ux0")):
+        with pytest.raises(ModelValidationError) as info:
+            validate_laminated_plate_zz_buckling_model(
+                _buckling_document(supports=supports))
+        assert (info.value.code, info.value.path) == (
+            "unsupported_constraint", path)
+    # compatible anchors: the x = 0 column (ux0 = 0 in the uniform state),
+    # the higher ux basis functions anywhere, and uy / w prescriptions
+    for prescribed in ({"9": {"ux0": 0.0}},
+                       {"18": {"ux0": 0.0, "uy1": 0.0}},
+                       {"17": {"ux1": 0.0}},
+                       {"10": {"w": 0.0, "uy0": 0.0}}):
+        spec = validate_laminated_plate_zz_buckling_model(_buckling_document(
+            supports={**base, "prescribed": prescribed}))
+        assert dict(spec.supports["prescribed"]) == prescribed
+
+
+def test_buckling_compatible_anchor_keeps_the_uniform_prebuckling_state():
+    """An x = 0 anchor realizes the declared compression exactly.
+
+    The minimal mount fixes ``ux0`` at one x = 0 node only; a second anchor
+    on that column (and a higher-basis pin on the loaded column) leaves the
+    recovered per-ply sigma_0 on the analytic uniform state.
+    """
+    pytest.importorskip("scipy.linalg")
+    material = _battery_material(LAYUPS["0100"])
+    laminate = _laminate_from(material)
+    strain0 = -1.0 / sum(laminate.rotated(ply)[0, 0] * (top - bottom)
+                         for ply, bottom, top in laminate.levels())
+    analytic = np.array([laminate.rotated(ply)[0, 0] * strain0
+                         for ply, _, _top in laminate.levels()])
+    result = solve_laminated_plate_zigzag_buckling(_buckling_document(
+        supports={"bending": "hard_simply_supported", "inplane_mount": "minimal",
+                  "prescribed": {"9": {"ux0": 0.0}, "17": {"ux1": 0.0}}}))
+    deviation = float(np.max(np.abs(
+        result.prebuckling_ply_stresses / analytic[None, :] - 1.0)))
+    assert deviation <= 1e-9

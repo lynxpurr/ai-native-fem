@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/lynxpurr/ai-native-fem/develop/schemas/model-v1.17.json",
   "title": "ANF model declaration 1.17",
-  "description": "Versioned SI inputs to the zig-zag laminated plate linear buckling solver: a bottom-to-top stack of 2..8 constant-thickness cross-ply plies at exactly 0 or 90 degrees with one shared thickness, inline isotropic or orthotropic materials and per-ply transverse shear moduli, and the through-thickness expansion u = u0 + u1 z + u2 z^2 + u3 z^3 + sum c_m H_m(z) on one coplanar rectangle (w = w0, eps_z = 0, shear factor 1). The DOF names per node are [ux0..ux3, cx1..cx_{n-1}, uy0..uy3, cy1..cy_{n-1}, w]. A buckling declaration carries exactly one load: the in-plane compressive line load compression_nx (N/m along e1, compression positive) whose force-controlled consistent end-line loads set the pre-buckling state under the y-symmetric uniform membrane idealization (uy = 0, the plane-strain strip of the reference); every prescribed support value must be zero (the 1.6 precedent). The buckling eigenproblem runs on the declared supports with uy free (the u_y,x geometric term is a general-plate physics path) and the classifier returns the critical load per half-wave mode m = 1..modes (bottom-row w(x) half-wave count); membrane ghost modes of the ascending spectrum (w-amplitude share below 0.2, a leading prefix before the first classified mode) are counted in spurious_mode_count and never returned. Runtime validation also checks UTF-8 JSON byte limits, duplicate keys, finite floating-point representation, the 2400-DOF mesh cap, the 8-ply cap, the equal-thickness rule, the 0/90 angle rule and the support/prescribed overlap rule. A one-element-wide row (ny = 1) is the strip calibre of the cylindrical-bending battery and stays a legal declaration.",
+  "description": "Versioned SI inputs to the zig-zag laminated plate linear buckling solver: a bottom-to-top stack of 2..8 constant-thickness cross-ply plies at exactly 0 or 90 degrees with one shared thickness, inline isotropic or orthotropic materials and per-ply transverse shear moduli, and the through-thickness expansion u = u0 + u1 z + u2 z^2 + u3 z^3 + sum c_m H_m(z) on one coplanar rectangle (w = w0, eps_z = 0, shear factor 1). The DOF names per node are [ux0..ux3, cx1..cx_{n-1}, uy0..uy3, cy1..cy_{n-1}, w]. A buckling declaration carries exactly one load: the in-plane compressive line load compression_nx (N/m along e1, compression positive) whose force-controlled consistent end-line loads set the pre-buckling state under the y-symmetric uniform membrane idealization (uy = 0, the plane-strain strip of the reference); every prescribed support value must be zero (the 1.6 precedent). The buckling eigenproblem runs on the declared supports with uy free (the u_y,x geometric term is a general-plate physics path). The classifier is the strip calibre: it labels a mode by the half-wave count of the j = 0 row w(x) after a y-symmetry test against the j = ny row; the bending rule pins both rows, so a declaration returns the honest empty-truncated result (mode_count 0, truncated true, the buckling_unclassifiable_modes diagnostic when bending-dominated modes are present) and the classified capability is the internal-entry strip battery. Membrane ghost modes of the ascending spectrum (w-amplitude share below 0.2, a leading prefix before the first classified mode) are counted in spurious_mode_count and never returned. The declared supports must leave the uniform pre-buckling shortening u_x = eps_0 x realizable: ux0 may be fixed on the x = 0 column only, so bending clamped and inplane_mount edge_fixed are rejected, as is a prescribed ux0 off that column. Runtime validation also checks UTF-8 JSON byte limits, duplicate keys, finite floating-point representation, the 2400-DOF mesh cap, the 8-ply cap, the equal-thickness rule, the 0/90 angle rule and the support/prescribed overlap rule. A one-element-wide row (ny = 1) is the strip calibre of the cylindrical-bending battery and stays a legal declaration.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -244,19 +244,17 @@
       "properties": {
         "bending": {
           "enum": [
-            "clamped",
             "hard_simply_supported"
           ],
-          "description": "Bending boundary rule of the zig-zag field; hard_simply_supported fixes w on the boundary, clamped additionally fixes every x-side DOF on the x-edges and every y-side DOF on the y-edges. The buckling eigenproblem runs on these supports with uy free."
+          "description": "Bending boundary rule of the zig-zag field; hard_simply_supported fixes w on the boundary. clamped (the 1.15/1.16 rule that additionally fixes every x-side DOF on the x-edges and every y-side DOF on the y-edges) is rejected for 1.17: it fixes the ux0 DOFs that carry compression_nx. The buckling eigenproblem runs on these supports with uy free."
         },
         "inplane_mount": {
           "enum": [
             "minimal",
-            "edge_fixed",
             "prescribed_only"
           ],
           "default": "minimal",
-          "description": "In-plane mount; minimal fixes ux0 and uy0 at the lower-left corner and uy0 at the lower-right corner (the three in-plane rigid modes), edge_fixed fixes ux0/uy0 on every boundary node, and prescribed_only applies no in-plane preset."
+          "description": "In-plane mount; minimal fixes ux0 and uy0 at the lower-left corner and uy0 at the lower-right corner (the three in-plane rigid modes) and prescribed_only applies no in-plane preset. edge_fixed (ux0/uy0 on every boundary node, the 1.15/1.16 option) is rejected for 1.17: it pins ux0 on the loaded x = lx column."
         },
         "prescribed": {
           "type": "object",
@@ -337,7 +335,7 @@
                 "type": "number"
               }
             },
-            "description": "Prescribed field-axis DOF values per node; a DOF already fixed by the support pattern is rejected. A buckling declaration prescribes zero values only (the 1.6 precedent). The cx/cy hats exist from cx1/cy1 up to the interior interfaces of the actual ply count."
+            "description": "Prescribed field-axis DOF values per node; a DOF already fixed by the support pattern is rejected. A buckling declaration prescribes zero values only (the 1.6 precedent); a prescribed ux0 is accepted on the x = 0 column only, since off that column it would block compression_nx (the uniform pre-buckling shortening has ux0 = eps_0 x there). The cx/cy hats exist from cx1/cy1 up to the interior interfaces of the actual ply count."
           },
           "default": {},
           "description": "Prescribed field-axis DOF values per node; interior nodes are allowed."

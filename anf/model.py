@@ -1144,7 +1144,10 @@ def _zigzag_buckling(parameters, supports, loads):
     ``nx >= 2`` ``ny >= 1`` keep the strip calibre legal; the 2400-DOF mesh
     cap of the 1.15 family applies unchanged.  The pre-buckling idealization
     (the y-symmetric uniform membrane state, uy == 0) and the uy-free
-    buckling eigenproblem are solver semantics, not declaration rules.
+    buckling eigenproblem are solver semantics, not declaration rules --
+    except that the declared supports must leave that state realizable:
+    ``ux0`` may be fixed on the x = 0 column only
+    (:func:`_zigzag_compression_anchor`).
     """
     parameters = _fields(parameters, "/model",
                          ("lx", "ly", "nx", "ny", "material"),
@@ -1184,7 +1187,42 @@ def _zigzag_buckling(parameters, supports, loads):
                 raise ModelValidationError(
                     f"/supports/prescribed/{key}/{name}", "unsupported_constraint",
                     "buckling supports must be zero displacements")
+    _zigzag_compression_anchor(supports, parameters["nx"])
     return parameters, {"compression_nx": compression}, supports
+
+
+def _zigzag_compression_anchor(supports, nx):
+    """Reject schema 1.17 supports that fix ``ux0`` off the x = 0 column.
+
+    ``compression_nx`` enters as force-controlled end-line loads on the ux
+    basis of the ``x = lx`` column, and the pre-buckling state is the uniform
+    membrane shortening ``u_x = eps_0 x``.  Only its ``ux0`` component is
+    nonzero -- ``eps_0 x`` at every node off ``x = 0`` -- so a fixed ``ux0``
+    there turns part of the declared compression into a reaction and the
+    pre-buckling stress is no longer the declared uniform state (measured on
+    a simply supported 10x10 plate at a/h = 10: ``edge_fixed`` 26% off the
+    analytic sigma_0 and N_cr reported 10.7% high; ``clamped`` drops the
+    whole load and the solve fails with ``buckling_no_positive_factor``).
+    ``clamped`` and ``edge_fixed`` fix ``ux0`` by pattern; a prescription can
+    fix it node by node.  The higher ux basis functions are zero in the
+    uniform state and stay free to pin anywhere.
+    """
+    if supports["bending"] == "clamped":
+        raise ModelValidationError(
+            "/supports/bending", "unsupported_constraint",
+            "clamped edges fix the ux0 DOFs that carry compression_nx; "
+            "a buckling declaration supports hard_simply_supported only")
+    if supports["inplane_mount"] == "edge_fixed":
+        raise ModelValidationError(
+            "/supports/inplane_mount", "unsupported_constraint",
+            "edge_fixed pins ux0 on the loaded x = lx column; compression_nx "
+            "needs it free (minimal or prescribed_only)")
+    for key, row in supports["prescribed"].items():
+        if "ux0" in row and int(key) % (nx + 1):
+            raise ModelValidationError(
+                f"/supports/prescribed/{key}/ux0", "unsupported_constraint",
+                "a prescribed ux0 off the x = 0 column blocks compression_nx; "
+                "anchor the in-plane x translation on the x = 0 column")
 
 
 def _frame3d_section(value, path):
