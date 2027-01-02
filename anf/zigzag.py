@@ -1353,9 +1353,10 @@ def load_zigzag_modal_result(directory):
 
 
 # Classifier thresholds of the buckling battery (design record D47-4): the
-# w-amplitude share of a classified mode exceeds 0.2 (the membrane ghosts
-# stay below), the bottom/top-row w(x) correlation of a y-symmetric mode
-# exceeds 0.8, and the half-wave count thresholds |w| below 0.05 of max|w|.
+# thickness-normalized w share of a classified mode exceeds 0.2 (the
+# membrane ghosts stay below), the bottom/top-row w(x) correlation of a
+# y-symmetric mode exceeds 0.8, and the half-wave count thresholds |w|
+# below 0.05 of max|w|.
 _BUCKLING_GHOST_SHARE = 0.2
 _BUCKLING_SYMMETRY_CORRELATION = 0.8
 _BUCKLING_HALF_WAVE_FRACTION = 0.05
@@ -1447,9 +1448,9 @@ class PlateZigZagBucklingResult:
     the mode shapes in the full-layout DOF order with the family sign
     convention (the largest component in magnitude is positive).
     ``spurious_mode_count`` is the leading membrane-ghost prefix of the
-    ascending buckling spectrum (w-amplitude share below 0.2, counted
-    before the first classified mode -- the buckling form of the 032
-    prefix semantics); ``truncated`` is True when not every
+    ascending buckling spectrum (thickness-normalized w share below 0.2,
+    counted before the first classified mode -- the buckling form of the
+    032 prefix semantics); ``truncated`` is True when not every
     ``m = 1..modes`` was classified.  ``diagnostics`` carries
     ``buckling_truncated`` then, when modes above the ghost share were
     skipped because the classifier's ``j = 0`` / ``j = ny`` rows carry no
@@ -1765,10 +1766,10 @@ def _solve_zigzag_buckling(parameters, supports, loads, modes,
             "no mode of the spectrum carries geometric work")
 
     # --- the classifier: ghost filter, y symmetry, half-wave count ----------
-    # Ghosts are the leading prefix below the w-amplitude share 0.2 (the
-    # buckling form of the 032 prefix semantics); the y symmetry compares
-    # the bottom and top node rows of w(x); the half-wave count of the
-    # bottom row assigns m.  The first mode classified for one m is its
+    # Ghosts are the leading prefix below the thickness-normalized w share
+    # 0.2 (the buckling form of the 032 prefix semantics); the y symmetry
+    # compares the bottom and top node rows of w(x); the half-wave count of
+    # the bottom row assigns m.  The first mode classified for one m is its
     # smallest load (the spectrum is scanned by descending mu = ascending
     # load).  Modes below the mu floor carry no geometric work and stop
     # the scan.  The classifier is the strip calibre: it reads the j = 0
@@ -1776,6 +1777,18 @@ def _solve_zigzag_buckling(parameters, supports, loads, modes,
     # pins the boundary w ring) or a uniform row has neither a correlation
     # nor a half-wave structure -- such a mode is skipped and counted, never
     # labelled from a zero profile (whose half-wave count is one by default).
+    # The share is evaluated on thickness-normalized coefficients: ux_k and
+    # uy_k multiply z^k, so their Euclidean weight follows the length unit
+    # (in SI units at a real plate thickness every mode would read as a
+    # ghost), while w and the interface hats are lengths; z measured in the
+    # total thickness is the battery's unit system (h = 1, weights one).
+    def _share_weight(dof):
+        local = dof % per_node
+        if local < 4 or side <= local < side + 4:
+            return laminate.thickness ** (local % side)
+        return 1.0
+
+    weights = np.array([_share_weight(dof) for dof in free])
     w_mask = np.array([dof % per_node == w_local for dof in free], dtype=bool)
     bottom = np.array([per_node * node + w_local
                        for node in range(nx + 1)], dtype=int)
@@ -1789,8 +1802,9 @@ def _solve_zigzag_buckling(parameters, supports, loads, modes,
         if mu <= _BUCKLING_MU_FLOOR:
             break
         column = vectors[:, index]
-        share = (float(column[w_mask] @ column[w_mask])
-                 / float(column @ column))
+        scaled = weights * column
+        share = (float(scaled[w_mask] @ scaled[w_mask])
+                 / float(scaled @ scaled))
         if share < _BUCKLING_GHOST_SHARE:
             if not classified:
                 spurious += 1

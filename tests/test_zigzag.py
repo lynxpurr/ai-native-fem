@@ -2159,8 +2159,9 @@ def test_buckling_c2_m2_m3_closed_loop(label, aoh, buckling_battery):
 def test_buckling_c3_classifier_semantics(label, aoh, buckling_battery):
     """C3: the returned modes pass the frozen classifier thresholds.
 
-    The Euclidean w-amplitude share of every returned mode exceeds 0.2
-    (the membrane ghosts stay below), the bottom/top-row w(x)
+    The thickness-normalized w share of every returned mode exceeds 0.2
+    (the membrane ghosts stay below; at the battery's h = 1 the normalized
+    and Euclidean shares coincide), the bottom/top-row w(x)
     correlation of a y-symmetric mode exceeds 0.8 (NaN proceeds, the
     solver's own semantics), and the bottom-row half-wave count under
     the 0.05 max|w| threshold labels m -- all recomputed here from the
@@ -2666,3 +2667,73 @@ def test_buckling_compatible_anchor_keeps_the_uniform_prebuckling_state():
     deviation = float(np.max(np.abs(
         result.prebuckling_ply_stresses / analytic[None, :] - 1.0)))
     assert deviation <= 1e-9
+
+
+def _free_rows_supports(nx, ny):
+    """Strip-calibre rows on a plate: w pinned on both x-end columns, the
+    long edges free, the battery's minimal in-plane mount."""
+    prescribed = {}
+    for j in range(ny + 1):
+        for i in (0, nx):
+            prescribed[str(j * (nx + 1) + i)] = {"w": 0.0}
+    prescribed["0"].update({"ux0": 0.0, "uy0": 0.0})
+    prescribed[str(nx)].update({"uy0": 0.0})
+    return {"bending": None, "inplane_mount": "prescribed_only",
+            "prescribed": prescribed}
+
+
+def _si_plate_document(s_L, s_E, compression):
+    """A 0.4 x 0.3 m [0/90/0] plate (3 x 2 mm plies, E1 25 GPa) expressed
+    in SI units (s_L = s_E = 1) or in the battery's normalized units
+    (length in the 6 mm total thickness, modulus in E1)."""
+    def ply(angle):
+        return {"angle_deg": angle, "thickness": 0.002 / s_L,
+                "material": {"kind": "orthotropic",
+                             "young_modulus_1": 25e9 / s_E,
+                             "young_modulus_2": 1e9 / s_E,
+                             "poisson_ratio_12": 0.25,
+                             "shear_modulus_12": 0.5e9 / s_E},
+                "transverse_shear_13": 0.5e9 / s_E,
+                "transverse_shear_23": 0.2e9 / s_E}
+    return {"schema_version": "1.17", "problem_type": "laminated_plate_zz",
+            "units": {"length": "m", "force": "N", "stress": "Pa"},
+            "model": {"lx": 0.4 / s_L, "ly": 0.3 / s_L, "nx": 8, "ny": 6,
+                      "material": {"kind": "laminate",
+                                   "plies": [ply(a) for a in (0, 90, 0)]}},
+            "supports": {"bending": "hard_simply_supported",
+                         "inplane_mount": "minimal"},
+            "loads": {"compression_nx": compression / (s_E * s_L)},
+            "analysis": {"type": "buckling", "modes": 3}}
+
+
+@pytest.mark.parametrize(("s_L", "s_E"), [(1.0, 1.0), (0.006, 25e9)],
+                         ids=["si", "normalized"])
+def test_buckling_share_does_not_follow_the_length_unit(s_L, s_E):
+    """The ghost filter's w share is unit-invariant.
+
+    ``ux_k`` and ``uy_k`` are the coefficients of ``z^k`` (length^(1-k)),
+    so a plain Euclidean share reads every mode of a realistic SI plate
+    as a ghost: the classified capability would exist in the battery's
+    normalized units only (h = 1).  The share is evaluated on
+    thickness-normalized coefficients, so the same physical plate gives
+    the same classification in both unit systems -- on the free rows the
+    classifier reads (internal entry) and on the pattern-mounted
+    declaration face (the honest empty result, both diagnostics).
+    """
+    pytest.importorskip("scipy.linalg")
+    document = _si_plate_document(s_L, s_E, 1000.0)
+    spec = validate_laminated_plate_zz_buckling_model(document)
+    free_rows = _solve_zigzag_buckling(
+        spec.model, _free_rows_supports(8, 6), spec.loads, 3)
+    assert free_rows.half_waves == (1, 2, 3)
+    assert free_rows.spurious_mode_count == 0
+    assert free_rows.diagnostics == ()
+    # N/m in both unit systems
+    assert free_rows.critical_loads * (s_E * s_L) == pytest.approx(
+        [57543.491, 228518.532, 507590.457], rel=1e-6)
+    declared = solve_laminated_plate_zigzag_buckling(document)
+    assert declared.mode_count == 0
+    assert declared.truncated
+    assert declared.diagnostics == ("buckling_truncated",
+                                    "buckling_unclassifiable_modes")
+    assert declared.spurious_mode_count == 671
