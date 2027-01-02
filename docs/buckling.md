@@ -6,6 +6,14 @@ solver returns the positive load factors at which the linearized stiffness
 becomes singular, together with the corresponding buckling modes.
 `lambda_cr * f_ref` is the critical physical load.
 
+Schema 1.17 adds the zig-zag laminated plate (`laminated_plate_zz`) with the
+same linear bifurcation reading: `anf.zigzag.solve_laminated_plate_zigzag_buckling`
+returns `PlateZigZagBucklingResult` with the critical compressive line load per
+classified half-wave mode, and the result serializes as a
+`buckling-results-v1.17` artifact directory; see
+[Zig-zag laminated plates](#zig-zag-laminated-plates-schema-117) below and
+[Zig-zag buckling analysis](methods.md#zig-zag-buckling-analysis).
+
 This is a linear elastic bifurcation analysis. It is not a capacity, a safety
 factor or a post-buckling path, and it does not account for imperfections,
 yielding or contact. Install the prerelease wheel with the `sparse` extra to provide SciPy
@@ -136,8 +144,143 @@ scale. A tension-only model and a zero preload both raise
   600-DOF cap; the eigensolve is dense and takes about 2.3 s at that size.
 - Axial-force geometric stiffness only; members under significant bending
   preload or lateral-torsional buckling need a different formulation.
-- No nonlinear capacity, post-buckling path, imperfection sensitivity, plates,
-  shells, 3D frames, lateral-torsional buckling or empirical reduction factors.
-- No result artifacts, CLI or MCP entry in the first release.
+- No nonlinear capacity, post-buckling path, imperfection sensitivity, shells,
+  3D frames, lateral-torsional buckling or empirical reduction factors. Plates
+  enter through the zig-zag laminated family (schema 1.17, below).
+- The schema 1.6 result carries no artifact, and no CLI or MCP entry ships in
+  the first release; the schema 1.17 result below does serialize.
 - The result is a bifurcation factor for the declared reference load, not a
   design code check.
+
+## Zig-zag laminated plates (schema 1.17)
+
+Schema 1.17 is the linear buckling surface of the zig-zag laminated plate
+family: the schema 1.15 envelope (a bottom-to-top stack of 2..8 equal-thickness
+cross-ply plies, `lx`/`ly`, `nx >= 2`, `ny >= 1`, the 2400-DOF cap) without
+`density`, exactly one load — the in-plane compressive line load `compression_nx`
+in N/m along `e1`, compression positive — and a `buckling` analysis block with
+`modes` from 1 to 20 (default 3):
+
+```json
+{
+  "schema_version": "1.17",
+  "problem_type": "laminated_plate_zz",
+  "units": {"length": "m", "force": "N", "stress": "Pa"},
+  "model": {
+    "lx": 0.4, "ly": 0.3, "nx": 8, "ny": 6,
+    "material": {"kind": "laminate", "plies": [
+        {"angle_deg": 0, "thickness": 0.002,
+         "material": {"kind": "orthotropic", "young_modulus_1": 25e9,
+                      "young_modulus_2": 1e9, "poisson_ratio_12": 0.25,
+                      "shear_modulus_12": 0.5e9},
+         "transverse_shear_13": 0.5e9, "transverse_shear_23": 0.2e9},
+        {"angle_deg": 90, "thickness": 0.002,
+         "material": {"kind": "orthotropic", "young_modulus_1": 25e9,
+                      "young_modulus_2": 1e9, "poisson_ratio_12": 0.25,
+                      "shear_modulus_12": 0.5e9},
+         "transverse_shear_13": 0.5e9, "transverse_shear_23": 0.2e9},
+        {"angle_deg": 0, "thickness": 0.002,
+         "material": {"kind": "orthotropic", "young_modulus_1": 25e9,
+                      "young_modulus_2": 1e9, "poisson_ratio_12": 0.25,
+                      "shear_modulus_12": 0.5e9},
+         "transverse_shear_13": 0.5e9, "transverse_shear_23": 0.2e9}]}
+  },
+  "supports": {"bending": "hard_simply_supported", "inplane_mount": "minimal"},
+  "loads": {"compression_nx": 1000.0},
+  "analysis": {"type": "buckling", "modes": 3}
+}
+```
+
+- `supports.bending` is `hard_simply_supported`; `inplane_mount` is `minimal`
+  or `prescribed_only`. The supports must leave the uniform pre-buckling
+  shortening `u_x = eps_0 x` realizable, so `ux0` may be prescribed on the
+  x = 0 column only: `clamped`, `edge_fixed` and a prescribed `ux0` anywhere
+  else are `unsupported_constraint` (they would turn part of the declared
+  compression into a support reaction). Every prescribed value must be zero.
+- The analysis is a Python interface with a dense eigensolver; install the
+  `sparse` extra.
+
+```python
+from pathlib import Path
+
+from anf.zigzag import load_zigzag_buckling_result
+from anf.zigzag import save_zigzag_buckling_result
+from anf.zigzag import solve_laminated_plate_zigzag_buckling
+
+model = Path("cross-ply-plate.json").read_bytes()
+result = solve_laminated_plate_zigzag_buckling(model)
+print(result.mode_count, result.half_waves, result.critical_loads)
+print(result.spurious_mode_count, result.truncated, result.diagnostics)
+
+directory = save_zigzag_buckling_result(result, Path.cwd(), "buckling-plate")
+restored = load_zigzag_buckling_result(directory)
+assert restored.input_hash == result.input_hash
+```
+
+`solve_laminated_plate_zigzag_buckling(model, modes=None)` accepts a validated
+declaration or the raw document and returns:
+
+| Field | Meaning |
+| --- | --- |
+| `critical_loads` | critical compressive line load `N_cr` per classified half-wave mode, N/m |
+| `half_waves` | the `m` of each classified mode, ascending |
+| `modes` | full-layout mode shapes with `"node3/uy1"` labels, one column per classified mode, largest component positive |
+| `residuals` | per-mode eigenpair residual `||K phi - lambda G phi|| / (||K phi|| + lambda ||G phi||)` |
+| `spurious_mode_count` | membrane ghosts of the ascending spectrum before the first classified mode |
+| `truncated`, `diagnostics` | whether every `m = 1..modes` was classified; `buckling_truncated`, `buckling_unclassifiable_modes` |
+| `prebuckling_ply_stresses`, `preload_residual` | per-element per-ply `sigma_x0` (Pa, compressive) and the pre-buckling free-DOF residual |
+| `dof_labels`, `versions`, `input_hash`, `model` | context for the run |
+
+The solve runs the pre-buckling membrane state first (`u_x = eps_0 x`, `u_y = 0`,
+the declared compression as consistent end-line loads), recovers `sigma_x0` per
+element and ply, assembles the geometric stiffness `K_g` and solves
+`K phi = lambda G phi` with `G = -K_g`; `lambda * compression_nx` is the
+critical line load. The pre-buckling state must balance within the chassis
+residual `1e-8` and every returned eigenpair within `2e-7`.
+
+**A declaration returns the honest empty result.** Both schema bending rules
+pin the boundary `w` ring, and the classifier — the strip calibre of the
+validation battery — reads the bottom and top node rows of `w(x)`. A row with
+zero range has neither a y-symmetry correlation nor a half-wave structure, so
+such a mode is unclassifiable and skipped. On the example above (819 DOFs,
+2.8 s) the two print lines read
+
+```text
+0 () []
+671 True ('buckling_truncated', 'buckling_unclassifiable_modes')
+```
+
+The pre-buckling leg is the analytic uniform membrane field (`sigma_x0`
+-245 098 Pa in the 0° plies, -9 804 Pa in the 90° ply; preload residual
+3.5e-15), and `spurious_mode_count` counts every membrane ghost of the scanned
+spectrum (671 of 706 modes above the geometric floor) because no mode was
+classified. The classified capability — `N_cr` per half-wave `m` — is the
+battery's, through the internal entry with free end rows; the ghost filter's
+`w` share is thickness-normalized, so none of this depends on the unit system.
+A classifier for pattern-mounted plates is a separate design block.
+
+The result serializes as a `buckling-results-v1.17` artifact directory —
+`manifest.json` (published last) and `arrays.npz` with `critical_loads`,
+`modes`, `residuals` and `prebuckling_ply_stresses`. The manifest carries the
+revalidatable declaration envelope (`compression_nx` included), the input
+hash, mode count, half-wave numbers, ghost count, diagnostics, versions, DOF
+labels, array metadata and the SHA-256 of the array file. The loader
+revalidates the envelope, the input hash, the DOF label order, the
+model-derived array shapes and the digest, and rejects non-finite values,
+non-positive critical loads, negative residuals, tensile pre-buckling stresses
+and unknown diagnostics with `ZigZagBucklingArtifactError`.
+
+Input errors raise `ModelValidationError` (`unsupported_schema`,
+`unsupported_analysis`, `unsupported_load`, `unsupported_constraint`,
+`no_free_dofs`, `invalid_value`). Numerical failures raise
+`ZigZagBucklingSolveError` with a `code` and return no partial result:
+
+| Code | Meaning |
+| --- | --- |
+| `buckling_no_free_dofs` | the supports fix every DOF |
+| `unstable_preload_model` | the pre-buckling solve failed or its free-DOF residual exceeds `1e-8` |
+| `non_finite_geometric`, `asymmetric_geometric` | the geometric stiffness guards |
+| `buckling_mechanism` | the free stiffness is singular or not positive definite |
+| `buckling_not_converged` | the eigenpairs are not finite or one exceeds the residual gate |
+| `buckling_no_positive_factor` | no mode of the spectrum carries geometric work |
+| `backend_unavailable` | SciPy is not installed |

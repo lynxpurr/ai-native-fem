@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import json
 import math
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -58,26 +59,33 @@ import pytest
 from anf.laminates import _laminate_from
 from anf.model import (
     ModelValidationError,
+    canonical_laminated_plate_zz_buckling_input_hash,
     canonical_laminated_plate_zz_input_hash,
     canonical_laminated_plate_zz_modal_input_hash,
+    validate_laminated_plate_zz_buckling_model,
     validate_laminated_plate_zz_model,
     validate_laminated_plate_zz_modal_model
 )
 from anf.structures import StructureSolveError
 from anf.zigzag import (
     _SIGNS_X,
+    PlateZigZagBucklingResult,
     PlateZigZagModalResult,
     PlateZigZagResult,
     ZigZagLayout,
     ZigZagModalSolveError,
     ZZField,
     _solve_zigzag,
+    _solve_zigzag_buckling,
     _solve_zigzag_modal,
+    _zigzag_half_waves,
     recover_zz_field,
     solve_laminated_plate_zigzag,
+    solve_laminated_plate_zigzag_buckling,
     solve_laminated_plate_zigzag_modal,
     transverse_shear_profile,
     zigzag_element,
+    zigzag_element_geometric,
     zigzag_element_mass
 )
 
@@ -1766,4 +1774,1253 @@ def test_modal_results_schema_file_and_inventory():
         (ROOT / ".github" / "workflows" / "release-files.json").read_text())
     for name in ("schemas/model-v1.16.json", "schemas/modal-results-v1.16.json",
                  "docs/releases/0.3.0.md"):
+        assert name in inventory["source_distribution"]
+
+
+# --- ANF-033: the zig-zag strip buckling battery (design record D47) ---------
+#
+# The battery is the strip calibre: ny = 1 strips with the corner-mount pin
+# family through the internal entry (the schema-declarable pattern mounts
+# pin the whole bottom/top w rows, and the frozen strip-calibre classifier
+# returns an honest empty-truncated result on every pattern-mounted
+# declaration -- the envelope contract test pins that face and the battery
+# cells carry the classified capability).  The FEM leg carries the 2D
+# plane-stress weights Qbar_11(k) = E1/(1 - nu12 nu21); the reference leg
+# is the clean-room initial-stress (x, z) strip whose per-layer constants
+# come from the full 3D compliance inverse (the sigma_z-eliminated
+# Q11b = Cxx - Cxz^2/Czz equals that 2D plane-stress Qbar_11 identically,
+# so both legs share one epsilon-to-sigma constant -- and NOT the halved
+# one-triangle symmetrization of _strain_constants, the frozen D45
+# modal-reference family this block deliberately does not touch).
+#
+# Frozen determinism (the 032 round-3 caliber): cross-platform CI compares
+# the frozen vectors at rel 1e-6; one machine's bitwise reproducibility is
+# asserted by the deterministic double run.
+BUCKLING_NX = {"0100": 91, "010900": 79}      # the 2400-DOF cap per ply count
+
+
+def _buckling_constants(angle):
+    """Per-layer (Cxx, Czz, Cxz, Gxz) by the full 3D compliance inverse.
+
+    The symmetric compliance S with S12 = -nu12/E1 = -nu21/E2 (and the
+    matching S13/S23 pairs), inverted numerically: the coupling entries
+    are the true symmetric ones.  The D47 battery verified this pair
+    against the frozen round-1 reference outputs (every cell closes
+    within brentq rounding, rel <= 2.4e-10); the sigma_z-eliminated
+    Q11b = Cxx - Cxz^2/Czz equals the 2D plane-stress
+    Qbar_11 = E1/(1 - nu12 nu21) identically, so the FEM and reference
+    legs share the epsilon-to-sigma constant.
+    """
+    s = np.zeros((6, 6))
+    s[0, 0], s[1, 1], s[2, 2] = 1.0 / E1, 1.0 / E2, 1.0 / E3
+    s[0, 1] = s[1, 0] = -NU12 / E1        # = -nu21/E2
+    s[0, 2] = s[2, 0] = -NU13 / E1         # = -nu31/E3
+    s[1, 2] = s[2, 1] = -NU23 / E2         # = -nu32/E3
+    s[3, 3], s[4, 4], s[5, 5] = 1.0 / G23, 1.0 / G13, 1.0 / G12
+    c = np.linalg.inv(s)
+    if angle == 0.0:            # material axes: 1 -> x, 2 -> y, 3 -> z
+        return c[0, 0], c[2, 2], c[0, 2], c[4, 4]
+    return c[1, 1], c[2, 2], c[1, 2], c[3, 3]
+
+
+class _StripBucklingReference:
+    """Clean-room initial-stress (x, z) strip: per-layer A(eps0) system.
+
+    u = U(z) cos(lam x), w = W(z) sin(lam x), lam = m pi/a; the state
+    y = (U, W, R, Z)^T (R = tau_xz amplitude, Z = sigma_z amplitude)
+    satisfies the per-layer first-order system
+
+        U' = -lam W + R/Qss
+        W' = (lam Qxz/Qzz) U + Z/Qzz
+        R' = lam^2 (Q11b + s_k) U - (lam Qxz/Qzz) Z
+        Z' = lam^2 s_k W + lam R
+
+    with s_k = Q11b(k) eps0 the uniform pre-buckling stress (compression
+    negative) and Q11b = Qxx - Qxz^2/Qzz the buckling membrane stiffness.
+    Both faces carry R = Z = 0, every interface [U, W, R, Z] is
+    continuous, and the buckling condition of one mode is
+    det [[P20, P21], [P30, P31]](eps0) = 0 of the propagator
+    P = prod_k expm(A_k h_k); N_cr = |eps_cr| sum_k Q11b(k) h_k.  At
+    s_k = 0 the system recovers the 032 static propagator entry for
+    entry.  The root rule is the reviewed full-bracket enumeration:
+    every sign change of the ascending-|eps0| grid is refined by brentq
+    and the shallowest compression root is the critical strain of the
+    mode (a first crossing from the deep end would grab a deeper
+    interlaced root -- the m = 3 thick-arm instance).  The scan window
+    is the stacked-layer Kirchhoff seed (the free-sliding stack
+    underestimates the bonded D11 by 13-27x) capped at 64x with the ~2x
+    margin.  Physical gates: the imposed-condition residual of the
+    rebuilt 4n x 4n system, a central-difference initial-stress
+    equilibrium residual (the s_k lam^2 terms), and the Rayleigh
+    identity elastic = |eps_cr| x unit-strain geometric energy.
+    """
+
+    def __init__(self, angles, a, h, constants=None):
+        from scipy.linalg import expm    # guaranteed by the callers' skips
+        self.a, self.h = a, h
+        self.n = len(angles)
+        self.levels = np.linspace(-h / 2.0, h / 2.0, self.n + 1)
+        self.constants = (constants if constants is not None else
+                          [_buckling_constants(angle) for angle in angles])
+        self._expm = expm
+
+    def _q11b(self, k):
+        cxx, czz, cxz, _ = self.constants[k]
+        return cxx - cxz ** 2 / czz
+
+    def n_unit(self):
+        """sum_k Q11b(k) h_k -- N per unit pre-buckling strain."""
+        return sum(self._q11b(k) * (self.levels[k + 1] - self.levels[k])
+                   for k in range(self.n))
+
+    def _a_of(self, k, lam, strain):
+        _, czz, cxz, qss = self.constants[k]
+        q11b = self._q11b(k)
+        s_k = q11b * strain
+        matrix = np.zeros((4, 4))
+        matrix[0, 1] = -lam
+        matrix[0, 2] = 1.0 / qss
+        matrix[1, 0] = lam * cxz / czz
+        matrix[1, 3] = 1.0 / czz
+        matrix[2, 0] = lam ** 2 * (q11b + s_k)
+        matrix[2, 3] = -lam * cxz / czz
+        matrix[3, 1] = lam ** 2 * s_k
+        matrix[3, 2] = lam
+        return matrix
+
+    def _propagator(self, lam, strain):
+        p = np.eye(4)
+        for k in range(self.n):
+            h_k = self.levels[k + 1] - self.levels[k]
+            p = self._expm(self._a_of(k, lam, strain) * h_k) @ p
+        return p
+
+    def determinant(self, lam, strain):
+        p = self._propagator(lam, strain)
+        return float(p[2, 0] * p[3, 1] - p[2, 1] * p[3, 0])
+
+    def _seed(self, lam):
+        """Stacked-layer Kirchhoff strain (the free-sliding lower bound)."""
+        stacked = sum(self._q11b(k)
+                      * (self.levels[k + 1] - self.levels[k]) ** 3 / 12.0
+                      for k in range(self.n))
+        return lam ** 2 * stacked / self.n_unit()
+
+    def buckling_strain(self, m):
+        """The shallowest compression root of mode m (a negative strain).
+
+        The ascending-|eps0| grid samples the compression side only (the
+        characteristic evaluates the determinant at -t), so every
+        enumerated root is a compression root and min(roots) is the
+        shallowest; the returned strain carries the compression sign.
+        """
+        from scipy.optimize import brentq    # guaranteed by the skips
+        lam = m * math.pi / self.a
+        seed = self._seed(lam)
+        grid = np.geomspace(seed / 20.0, 64.0 * seed, 1200)
+
+        def characteristic(t):
+            return self.determinant(lam, -t)
+
+        values = [characteristic(t) for t in grid]
+        roots = []
+        for i in np.where(np.sign(values[:-1]) * np.sign(values[1:]) < 0)[0]:
+            root = brentq(characteristic, grid[i], grid[i + 1],
+                          xtol=1e-13, rtol=1e-13)
+            if not roots or abs(root - roots[-1]) > 1e-7 * root:
+                roots.append(float(root))
+        return -min(roots)
+
+    def buckling_load(self, m):
+        """(eps_cr, N_cr) of mode m -- eps_cr negative under compression."""
+        eps = self.buckling_strain(m)
+        return eps, abs(eps) * self.n_unit()
+
+    def system(self, lam, strain):
+        """The homogeneous 4n x 4n condition matrix at (lam, strain)."""
+        n, nunk = self.n, 4 * self.n
+        matrix = np.zeros((nunk, nunk))
+        row = 0
+
+        def put(vector):
+            nonlocal row
+            matrix[row] = vector
+            row += 1
+
+        def bottom(k):
+            block = np.zeros((4, nunk))
+            block[:, 4 * k:4 * k + 4] = np.eye(4)
+            return block
+
+        put(bottom(0)[2])        # bottom face: R = 0
+        put(bottom(0)[3])        # bottom face: Z = 0
+        for k in range(n - 1):
+            top = self._expm(self._a_of(k, lam, strain)
+                             * (self.levels[k + 1] - self.levels[k])) @ bottom(k)
+            nxt = bottom(k + 1)
+            for component in range(4):
+                put(top[component] - nxt[component])
+        top = self._expm(self._a_of(n - 1, lam, strain)
+                         * (self.levels[n] - self.levels[n - 1])) @ bottom(n - 1)
+        put(top[2])              # top face: R = 0
+        put(top[3])              # top face: Z = 0
+        assert row == nunk
+        return matrix
+
+    def mode(self, lam, strain):
+        """The null state coefficients (max |c| = 1, W(0) > 0)."""
+        matrix = self.system(lam, strain)
+        coefficients = np.linalg.svd(matrix)[2][-1]
+        coefficients = coefficients / np.max(np.abs(coefficients))
+        if self._state(lam, strain, 0.0, coefficients)[1] < 0.0:
+            coefficients = -coefficients
+        return coefficients
+
+    def _state(self, lam, strain, z, coefficients):
+        k = self._layer_of(z)
+        return (self._expm(self._a_of(k, lam, strain) * (z - self.levels[k]))
+                @ coefficients[4 * k:4 * k + 4])
+
+    def _layer_of(self, z):
+        k = 0
+        for kk in range(self.n):
+            if z <= self.levels[kk + 1] + 1e-12:
+                k = kk
+                break
+        return k
+
+    def fields(self, lam, strain, coefficients, x, z):
+        """Physical amplitudes u, w, sigma_x, sigma_z, tau_xz at (x, z)."""
+        u, w_amp, r, sig_z = self._state(lam, strain, z, coefficients)
+        cxx, czz, cxz, qss = self.constants[self._layer_of(z)]
+        dw = (sig_z + lam * cxz * u) / czz
+        return {
+            "u": u * math.cos(lam * x), "w": w_amp * math.sin(lam * x),
+            "sigma_x": (-lam * cxx * u + cxz * dw) * math.sin(lam * x),
+            "sigma_z": sig_z * math.sin(lam * x),
+            "tau_xz": r * math.cos(lam * x)}
+
+    def condition_residual(self, lam, strain, coefficients):
+        """Max |M c| of the imposed face and interface conditions."""
+        return float(np.max(np.abs(self.system(lam, strain) @ coefficients)))
+
+    def equilibrium_residual(self, lam, strain, coefficients):
+        """Worst raw central-difference initial-stress equilibrium residual.
+
+        d(tau)/dz + d(sigma_x)/dx - s_k lam^2 u = 0 and d(sigma_z)/dz +
+        d(tau)/dx - s_k lam^2 w = 0 strictly inside each layer (the flux
+        derivatives jump at the interfaces), on the max-|c| = 1
+        amplitude convention of mode().
+        """
+        worst = 0.0
+        dz = 1e-6 * self.h
+        dx = 1e-6 * self.a
+        step = self.h / self.n
+        spots = [(self.a / 4.0, self.levels[k] + step * fraction)
+                 for k in range(self.n) for fraction in (0.3, 0.5, 0.7)]
+        for xq, zq in spots:
+            s_k = self._q11b(self._layer_of(zq)) * strain
+            at = self.fields(lam, strain, coefficients, xq, zq)
+            tau_p = self.fields(lam, strain, coefficients, xq, zq + dz)["tau_xz"]
+            tau_m = self.fields(lam, strain, coefficients, xq, zq - dz)["tau_xz"]
+            sig_p = self.fields(lam, strain, coefficients, xq, zq + dz)["sigma_z"]
+            sig_m = self.fields(lam, strain, coefficients, xq, zq - dz)["sigma_z"]
+            sx_p = self.fields(lam, strain, coefficients, xq + dx, zq)["sigma_x"]
+            sx_m = self.fields(lam, strain, coefficients, xq - dx, zq)["sigma_x"]
+            tx_p = self.fields(lam, strain, coefficients, xq + dx, zq)["tau_xz"]
+            tx_m = self.fields(lam, strain, coefficients, xq - dx, zq)["tau_xz"]
+            first = ((tau_p - tau_m) / (2.0 * dz) + (sx_p - sx_m) / (2.0 * dx)
+                     - lam ** 2 * s_k * at["u"])
+            second = ((sig_p - sig_m) / (2.0 * dz) + (tx_p - tx_m) / (2.0 * dx)
+                      - lam ** 2 * s_k * at["w"])
+            worst = max(worst, abs(first), abs(second))
+        return worst
+
+    def rayleigh(self, lam, strain, coefficients):
+        """|elastic - |eps_cr| geometric_unit| / elastic of the full identity."""
+        nodes, weights = np.polynomial.legendre.leggauss(64)
+        energy = 0.0
+        geometric = 0.0
+        for k in range(self.n):
+            lower, upper = float(self.levels[k]), float(self.levels[k + 1])
+            centre, span = (lower + upper) / 2.0, (upper - lower) / 2.0
+            cxx, czz, cxz, qss = self.constants[k]
+            q11b = self._q11b(k)
+            for zeta, weight in zip(nodes, weights):
+                z = centre + span * zeta
+                u, w_amp, r, sig_z = self._state(lam, strain, z, coefficients)
+                du = r / qss - lam * w_amp
+                dw = (sig_z + lam * cxz * u) / czz
+                energy += weight * span * (
+                    lam ** 2 * cxx * u ** 2 - 2.0 * lam * cxz * u * dw
+                    + czz * dw ** 2 + qss * (du + lam * w_amp) ** 2)
+                geometric += weight * span * q11b * (u ** 2 + w_amp ** 2)
+        energy *= self.a / 2.0
+        geometric *= lam ** 2 * self.a / 2.0
+        return float(abs(energy - abs(strain) * geometric) / abs(energy))
+
+
+def _buckling_case(angles, aoh, nx):
+    """Solve one buckling battery cell plus its clean-room reference."""
+    parameters = {"lx": aoh * H, "ly": STRIP_LY, "nx": nx, "ny": 1,
+                  "material": _battery_material(angles), "orientation": None}
+    result = _solve_zigzag_buckling(parameters, _strip_supports(nx),
+                                    {"compression_nx": 1.0}, 3)
+    reference = _StripBucklingReference(angles, aoh * H, H)
+    loads = [reference.buckling_load(m)[1] for m in (1, 2, 3)]
+    return result, reference, loads
+
+
+def _buckling_cell_metrics(angles, aoh, nx):
+    """Full frozen-vector metrics of one buckling battery cell.
+
+    (N_ref[3], N_fem[3], the relative closures m1..m3, the ghost prefix,
+    the pre-buckling sigma_0 recovery deviation, the preload residual,
+    the eigenpair residual, and the reference's own physical-gate
+    levels: condition, FD equilibrium, Rayleigh identity.)
+    """
+    result, reference, loads = _buckling_case(angles, aoh, nx)
+    rel = [float(result.critical_loads[m] / loads[m] - 1.0) for m in range(3)]
+    laminate = _laminate_from(_battery_material(angles))
+    strain0 = -1.0 / sum(laminate.rotated(p)[0, 0] * (t - b)
+                         for p, b, t in laminate.levels())
+    analytic = np.array([laminate.rotated(p)[0, 0] * strain0
+                         for p, _, _t in laminate.levels()])
+    deviation = float(np.max(np.abs(result.prebuckling_ply_stresses
+                                    / analytic[None, :] - 1.0)))
+    gates = []
+    for m in (1, 2, 3):
+        strain = reference.buckling_strain(m)
+        lam = m * math.pi / (aoh * H)
+        coefficients = reference.mode(lam, strain)
+        gates.append((reference.condition_residual(lam, strain, coefficients),
+                      reference.equilibrium_residual(lam, strain, coefficients),
+                      reference.rayleigh(lam, strain, coefficients)))
+    return {
+        "n_ref": loads,
+        "n_fem": [float(value) for value in result.critical_loads],
+        "rel": rel,
+        "spurious": int(result.spurious_mode_count),
+        "preload_dev": deviation,
+        "preload_residual": float(result.preload_residual),
+        "residual": float(result.residuals.max()),
+        "ref_condition": max(g[0] for g in gates),
+        "ref_fd": max(g[1] for g in gates),
+        "ref_rayleigh": max(abs(g[2]) for g in gates),
+    }
+
+
+BUCKLING_FROZEN = {  # measured 2026-12-31, nx = 91/79, this venv
+    ("0100", 4.0): ([0.2166799706544118, 0.2857529982594925, 0.3184591451239651], [0.2178677204527091, 0.2944494084904851, 0.33462058031420444], [0.0054815855600778285, 0.030433312280053082, 0.05074884938207136], 1, 1.493627443949208e-11, 1.5248139864345149e-13, 5.358063276602066e-13, 2.921e-12, 8.730e-09, 5.449e-12),
+    ("0100", 10.0): ([0.10826548787488348, 0.19214257857332326, 0.23581928068792124], [0.10813335226331451, 0.19262478543359193, 0.23829858950996574], [-0.0012204776809546791, 0.0025096304205403097, 0.010513596745830078], 2, 5.2158721786099704e-11, 1.4268852760392297e-13, 1.0695975215677245e-12, 1.110e-15, 6.715e-11, 4.017e-15),
+    ("0100", 20.0): ([0.04094895949816363, 0.10826548787488348, 0.15825886796853525], [0.040911847099157135, 0.10823804254249883, 0.15847459804442368], [-0.0009063087184951746, -0.0002535002882577686, 0.0013631468407275804], 1, 3.17197379473555e-11, 1.484300038116571e-13, 2.2194903735432038e-12, 4.986e-16, 2.131e-11, 1.754e-13),
+    ("0100", 50.0): ([0.007687308127574748, 0.02797083488811532, 0.05477231543638966], [0.007712901423014069, 0.028076353535063697, 0.05501705899071245], [0.0033292922586929397, 0.0037724525338787007, 0.004468380647647097], 1, 6.218003889557622e-11, 1.2560191600107237e-13, 1.3853279194736757e-11, 8.188e-16, 1.722e-12, 6.010e-14),
+    ("0100", 100.0): ([0.001971036107243353, 0.007687308127574748, 0.01660741046243275], [0.0020071669800689764, 0.007832019435987093, 0.016933250033922775], [0.018330903575457747, 0.018824705086720517, 0.0196201311593458], 1, 5.926037438541698e-12, 1.5404546034692373e-13, 8.464489119842842e-11, 7.213e-16, 2.169e-13, 3.185e-14),
+    ("010900", 4.0): ([0.18755898161665602, 0.23994790097196858, 0.26699027991923874], [0.18845611319611877, 0.24623267298032478, 0.28027575615347006], [0.004783197113409132, 0.026192235826603127, 0.04976014946405538], 1, 4.671951714385614e-11, 1.4495699391499792e-13, 4.0515234855018865e-13, 3.382e-13, 9.543e-10, 9.012e-13),
+    ("010900", 10.0): ([0.09735338303733379, 0.1683641910369212, 0.20204108655661757], [0.09728572539807685, 0.16880984570438495, 0.2038857051613367], [-0.0006949695752328511, 0.0026469682461516264, 0.009129918256513658], 2, 1.0873590916560261e-10, 1.227095854736768e-13, 7.148279226353186e-13, 4.410e-15, 3.566e-11, 3.047e-13),
+    ("010900", 20.0): ([0.037198221033308186, 0.09735338303733379, 0.14051810813591267], [0.03718965983509584, 0.09740630319557622, 0.14082778267276752], [-0.00023015074308740946, 0.0005435882821056559, 0.002203805196091313], 2, 3.8481662301137476e-11, 1.082195125752053e-13, 1.7591721874911952e-12, 1.015e-14, 7.788e-12, 1.572e-12),
+    ("010900", 50.0): ([0.0070088014216736355, 0.025446923937573494, 0.049670010788776024], [0.007044919158672159, 0.025592830038632174, 0.049999656404688654], [0.005153197362224526, 0.005733742177114198, 0.0066367131930685685], 1, 1.539435245945242e-11, 1.3112926184914678e-13, 1.1282039511007648e-11, 8.396e-16, 1.542e-12, 2.460e-14),
+    ("010900", 100.0): ([0.0017981040233695455, 0.0070088014216736355, 0.015127544507256816], [0.0018416913367545055, 0.0071832201835998625, 0.015519707048041414], [0.024240707333093914, 0.024885676085337982, 0.02592374067030323], 1, 5.831779503751022e-12, 1.295144129254336e-13, 9.757394573361341e-11, 8.396e-16, 2.011e-13, 5.116e-14),
+}
+
+BUCKLING_CELLS = [(label, aoh) for label in BUCKLING_NX for aoh in AOH]
+
+
+@pytest.fixture(scope="module")
+def buckling_battery():
+    """Full metrics of the buckling battery grid: ten cells at the cap nx."""
+    pytest.importorskip("scipy.linalg")
+    return {key: _buckling_cell_metrics(LAYUPS[key[0]], key[1],
+                                        BUCKLING_NX[key[0]])
+            for key in BUCKLING_CELLS}
+
+
+@pytest.mark.parametrize(("label", "aoh"), BUCKLING_CELLS)
+def test_buckling_c1_m1_closed_loop(label, aoh, buckling_battery):
+    """C1: N_cr(m1) vs the expm 3D reference -- 1.5% thick, 0.5% mid, 5% at 100."""
+    cell = buckling_battery[(label, aoh)]
+    gate = {4.0: 0.015, 10.0: 0.005, 20.0: 0.005, 50.0: 0.015,
+            100.0: 0.05}[aoh]
+    assert abs(cell["rel"][0]) <= gate
+
+
+@pytest.mark.parametrize(("label", "aoh"), BUCKLING_CELLS)
+def test_buckling_c2_m2_m3_closed_loop(label, aoh, buckling_battery):
+    """C2: N_cr(m2)/N_cr(m3) closures -- a/h = 4 is recorded without a gate."""
+    cell = buckling_battery[(label, aoh)]
+    if aoh == 4.0:
+        pytest.skip("a/h = 4 is recorded without a gate (SPEC C2)")
+    gate = 0.025 if aoh <= 20.0 else 0.015 if aoh == 50.0 else 0.055
+    assert abs(cell["rel"][1]) <= gate
+    assert abs(cell["rel"][2]) <= gate
+
+
+@pytest.mark.parametrize(("label", "aoh"), [BUCKLING_CELLS[0], BUCKLING_CELLS[5]])
+def test_buckling_c3_classifier_semantics(label, aoh, buckling_battery):
+    """C3: the returned modes pass the frozen classifier thresholds.
+
+    The thickness-normalized w share of every returned mode exceeds 0.2
+    (the membrane ghosts stay below; at the battery's h = 1 the normalized
+    and Euclidean shares coincide), the bottom/top-row w(x)
+    correlation of a y-symmetric mode exceeds 0.8 (a row with zero
+    range is unclassifiable and skipped before the correlation -- the
+    declaration-face case), and the bottom-row half-wave count under
+    the 0.05 max|w| threshold labels m -- all recomputed here from the
+    returned mode shapes.
+    """
+    pytest.importorskip("scipy.linalg")
+    result, _, _ = _buckling_case(LAYUPS[label], aoh, BUCKLING_NX[label])
+    layout = result.mesh
+    per_node, side = layout.per_node, layout.side
+    w_local = 2 * side
+    mask = np.array([dof % per_node == w_local
+                     for dof in range(layout.dof_count)])
+    bottom = np.array([per_node * node + w_local
+                       for node in range(layout.nx + 1)])
+    top = np.array([per_node * (layout.ny * (layout.nx + 1) + node) + w_local
+                    for node in range(layout.nx + 1)])
+    assert tuple(result.half_waves) == (1, 2, 3)
+    for m, column in zip(result.half_waves, result.modes.T):
+        share = float(column[mask] @ column[mask]) / float(column @ column)
+        assert share >= 0.2
+        correlation = np.corrcoef(column[bottom], column[top])[0, 1]
+        assert not correlation < 0.8
+        assert _zigzag_half_waves(column[bottom]) == m
+
+
+@pytest.mark.parametrize(("label", "aoh"), BUCKLING_CELLS)
+def test_buckling_c4_reference_physical_gates(label, aoh, buckling_battery):
+    """C4: the clean-room reference's own physical gates.
+
+    The face/interface condition residual holds 1e-9; the FD
+    initial-stress equilibrium residual is segmented (thick arm
+    1e-7, thin arms 1e-4 -- the thin values sit on the difference
+    noise floor); the Rayleigh identity holds 1e-5.
+    """
+    cell = buckling_battery[(label, aoh)]
+    assert cell["ref_condition"] <= 1e-9
+    fd_gate = 1e-7 if aoh == 4.0 else 1e-4
+    assert cell["ref_fd"] <= fd_gate
+    assert cell["ref_rayleigh"] <= 1e-5
+
+
+@pytest.mark.parametrize(("label", "aoh"), BUCKLING_CELLS)
+def test_buckling_c5_preload_path_and_eigenpairs(label, aoh, buckling_battery):
+    """C5: the pre-buckling path equivalence and the eigenpair residuals.
+
+    The recovered per-element per-ply sigma_x0 equals the analytic uniform
+    membrane field of the declared compression (the y-symmetric
+    idealization is recovered exactly), the preload free-DOF relative
+    residual holds the chassis 1e-8 gate, and the classified eigenpairs
+    hold the 010 exact-form residual gate 2e-7.
+    """
+    cell = buckling_battery[(label, aoh)]
+    assert cell["preload_dev"] <= 1e-9
+    assert cell["preload_residual"] <= 1e-8
+    assert cell["residual"] <= 2e-7
+
+
+@pytest.mark.parametrize(("label", "aoh"), BUCKLING_CELLS)
+def test_buckling_frozen_vectors_rel_1e6(label, aoh, buckling_battery):
+    """Frozen vectors at the rel-1e-6 cross-platform tolerance.
+
+    Only the critical loads (both legs) and the integer ghost-prefix
+    counts are frozen comparisons; every derived metric stays under
+    its acceptance gate (C1/C2/C4/C5) plus the same-machine bitwise
+    double run.
+    """
+    frozen = BUCKLING_FROZEN[(label, aoh)]
+    cell = buckling_battery[(label, aoh)]
+    for measured, target in zip(cell["n_ref"], frozen[0]):
+        assert measured == pytest.approx(target, rel=1e-6)
+    for measured, target in zip(cell["n_fem"], frozen[1]):
+        assert measured == pytest.approx(target, rel=1e-6)
+    assert cell["spurious"] == frozen[3]
+
+
+def test_buckling_battery_is_deterministic_double_run():
+    """One machine's bitwise reproducibility: two solves agree bit for bit."""
+    pytest.importorskip("scipy.linalg")
+    first = _buckling_cell_metrics(LAYUPS["0100"], 10.0, BUCKLING_NX["0100"])
+    second = _buckling_cell_metrics(LAYUPS["0100"], 10.0, BUCKLING_NX["0100"])
+    assert first["n_fem"] == second["n_fem"]
+    assert first["n_ref"] == second["n_ref"]
+    assert first["residual"] == second["residual"]
+    assert first["preload_dev"] == second["preload_dev"]
+
+
+def test_buckling_independent_small_assembly_agrees():
+    """The research machine's own defense, ported to the buckling pair: an
+    independently scattered (K, -K_G) pair with the analytic uniform
+    sigma_0 reproduces the solver's classified loads per half-wave and
+    the leading ghost prefix (the recovered-vs-analytic sigma_0 roundoff
+    keeps this off bitwise, so rel 1e-10 holds the pair).
+    """
+    pytest.importorskip("scipy.linalg")
+    from scipy.linalg import eigh as dense_eigh
+    label, aoh, nx = "0100", 10.0, 8
+    result = _solve_zigzag_buckling(
+        {"lx": aoh * H, "ly": STRIP_LY, "nx": nx, "ny": 1,
+         "material": _battery_material(LAYUPS[label]), "orientation": None},
+        _strip_supports(nx), {"compression_nx": 1.0}, 3)
+    laminate = _laminate_from(_battery_material(LAYUPS[label]))
+    layout = result.mesh
+    per_node, side = layout.per_node, layout.side
+    w_local = 2 * side
+    width = aoh * H / nx
+    strain0 = -1.0 / sum(laminate.rotated(p)[0, 0] * (t - b)
+                         for p, b, t in laminate.levels())
+    layer_sigmas = [laminate.rotated(p)[0, 0] * strain0
+                    for p, _, _t in laminate.levels()]
+    stiffness = np.zeros((layout.dof_count,) * 2)
+    geometric = np.zeros_like(stiffness)
+    element = zigzag_element(width, STRIP_LY, laminate)
+    geo_element = zigzag_element_geometric(width, STRIP_LY, laminate,
+                                          layer_sigmas)
+    for nodes in layout.elements():
+        dofs = np.array([per_node * node + k
+                         for node in nodes for k in range(per_node)])
+        stiffness[np.ix_(dofs, dofs)] += element
+        geometric[np.ix_(dofs, dofs)] -= geo_element    # G = -K_G
+    names = layout.dof_names()
+    fixed = sorted({per_node * node + names.index(name)
+                    for node, name in _zigzag_pairs(layout, nx)})
+    free = np.setdiff1d(np.arange(layout.dof_count), fixed)
+    eigenvalues, vectors = dense_eigh(geometric[np.ix_(free, free)],
+                                      stiffness[np.ix_(free, free)])
+    order = np.argsort(eigenvalues)[::-1]
+    w_mask = np.array([dof % per_node == w_local for dof in free])
+    bottom = np.array([per_node * node + w_local
+                       for node in range(layout.nx + 1)])
+    top = np.array([per_node * (layout.ny * (layout.nx + 1) + node) + w_local
+                    for node in range(layout.nx + 1)])
+    spurious = 0
+    classified = {}
+    for column_index in order:
+        mu = float(eigenvalues[column_index])
+        if mu <= 1e-14:
+            break
+        column = vectors[:, column_index]
+        share = float(column[w_mask] @ column[w_mask]) / float(column @ column)
+        if share < 0.2:
+            if not classified:
+                spurious += 1
+            continue
+        vector = np.zeros(layout.dof_count)
+        vector[free] = column
+        correlation = np.corrcoef(vector[bottom], vector[top])[0, 1]
+        if correlation < 0.8:
+            continue
+        half_waves = _zigzag_half_waves(vector[bottom])
+        if half_waves not in classified:
+            classified[half_waves] = 1.0 / mu
+        if len(classified) >= 3 and all(m in classified for m in (1, 2, 3)):
+            break
+    assert sorted(classified) == [1, 2, 3]
+    for m, load in zip(result.half_waves, result.critical_loads):
+        assert load == pytest.approx(classified[m], rel=1e-10)
+    assert result.spurious_mode_count == spurious
+
+
+def test_buckling_element_geometric_symmetric_nsd_and_ramps():
+    """The geometric element is symmetric, negative semidefinite under
+    compression, and exact on the w and ux0 x-ramp coefficient fields
+    (their fields are (1 + xi)/2 -- a constant x-gradient -- so the
+    weighted geometric energy closes in closed form).
+    """
+    laminate = _laminate_from(_battery_material(LAYUPS["0100"]))
+    width, height = 0.5, 1.0
+    layer_sigmas = (-1.0,) * 3
+    geometric = zigzag_element_geometric(width, height, laminate, layer_sigmas)
+    assert np.allclose(geometric, geometric.T)
+    # negative semidefinite up to the rounding of the null-space eigenvalues
+    assert np.max(np.linalg.eigvalsh(geometric)) <= 1e-12
+    per_node = geometric.shape[0] // 4
+    side = (per_node - 1) // 2
+    expected = sum(sigma * (upper - lower)
+                   for sigma, (_ply, lower, upper)
+                   in zip(layer_sigmas, laminate.levels())) * height / width
+    for offset in (2 * side, 0):          # the w row, then the ux0 row
+        ramp = np.zeros(geometric.shape[0])
+        for node in (1, 2):               # the +xi corners (s1 + s2 = (1+xi)/2)
+            ramp[node * per_node + offset] = 1.0
+        assert float(ramp @ geometric @ ramp) == pytest.approx(expected,
+                                                                rel=1e-12)
+
+
+def test_buckling_reference_thin_limits():
+    """C4 recorded values: N_cr/N_Kirchhoff of the single 0-degree layer.
+
+    The shear correction O((h/a)^2): the recorded SPEC values
+    0.980/0.995/0.9987 at a/h = 50/100/200 and 0.99965 for the single
+    isotropic layer (E = 25, nu = 0.25, G = 10) at a/h = 100.
+    """
+    pytest.importorskip("scipy.linalg")
+    for aoh, recorded in ((50.0, 0.980), (100.0, 0.995), (200.0, 0.9987)):
+        reference = _StripBucklingReference((0.0,), aoh * H, H)
+        _, n_cr = reference.buckling_load(1)
+        kirchhoff = (math.pi ** 2 * reference._q11b(0) * H ** 3
+                     / (12.0 * (aoh * H) ** 2))
+        assert abs(n_cr / kirchhoff - recorded) <= 1e-3
+    isotropic = _StripBucklingReference((0.0,), 100.0 * H, H,
+                                       constants=[(30.0, 30.0, 10.0, 10.0)])
+    _, n_cr = isotropic.buckling_load(1)
+    kirchhoff = (math.pi ** 2 * isotropic._q11b(0) * H ** 3
+                 / (12.0 * (100.0 * H) ** 2))
+    assert abs(n_cr / kirchhoff - 0.99965) <= 1e-3
+
+
+def _buckling_document(**overrides):
+    """A minimal valid schema 1.17 declaration for the contract tests."""
+    document = {
+        "schema_version": "1.17", "problem_type": "laminated_plate_zz",
+        "units": {"length": "m", "force": "N", "stress": "Pa"},
+        "model": {"lx": 4.0, "ly": 1.0, "nx": 8, "ny": 2,
+                  "material": _battery_material(LAYUPS["0100"])},
+        "supports": {"bending": "hard_simply_supported",
+                     "inplane_mount": "minimal"},
+        "loads": {"compression_nx": 1.0},
+        "analysis": {"type": "buckling", "modes": 3},
+    }
+    document.update(overrides)
+    return document
+
+
+def test_buckling_envelope_round_trip_and_contract():
+    """Public entry, result contract and hash equality on one declaration.
+
+    The pattern-mounted schema face is an honest empty-truncated solve:
+    hard_simply_supported pins the w ring, so the bottom and top node
+    rows carry no free w and the frozen strip-calibre classifier of the
+    battery labels nothing on this model (every mode's w share stays
+    below 0.2 -- the 032 overconstrained precedent).  The battery cells
+    carry the classified capability;
+    this face pins the declaration contract, the pre-buckling leg and
+    the empty-truncated result semantics.  On larger plates bending-
+    dominated modes do exceed the share; they are skipped as
+    unclassifiable (the declaration-face fix tests below), so the face
+    stays empty by construction -- the share measurement of this one
+    model is not the reason.
+    """
+    pytest.importorskip("scipy.linalg")
+    document = _buckling_document()
+    spec = validate_laminated_plate_zz_buckling_model(document)
+    assert spec.schema_version == "1.17"
+    assert spec.analysis_type == "buckling"
+    assert spec.modes == 3
+    result = solve_laminated_plate_zigzag_buckling(document)
+    assert isinstance(result, PlateZigZagBucklingResult)
+    assert result.mode_count == 0
+    assert result.truncated is True
+    assert result.diagnostics == ("buckling_truncated",)
+    assert result.half_waves == ()
+    assert result.critical_loads.shape == (0,)
+    assert result.modes.shape == (len(result.dof_labels), 0)
+    assert result.residuals.shape == (0,)
+    assert result.input_hash == canonical_laminated_plate_zz_buckling_input_hash(spec)
+    assert result.dof_labels == result.mesh.dof_labels()
+    assert result.dof_labels[0] == "node0/ux0"
+    assert result.verification_status == "solved_unverified"
+    assert result.versions and result.input_hash
+    assert result.model.schema_version == "1.17"
+    assert result.modes.flags.writeable is False
+    # the pre-buckling leg runs and closes on the schema face too
+    assert result.preload_residual <= 1e-8
+    assert np.isfinite(result.prebuckling_ply_stresses).all()
+    assert result.spurious_mode_count >= 1
+
+
+def test_buckling_default_modes_and_count():
+    pytest.importorskip("scipy.linalg")
+    default = validate_laminated_plate_zz_buckling_model(
+        _buckling_document(analysis={"type": "buckling"}))
+    assert default.modes == 3       # the declaration default
+    result = solve_laminated_plate_zigzag_buckling(
+        _buckling_document(analysis={"type": "buckling"}))
+    assert result.mode_count == 0          # the pattern-mounted face
+    assert solve_laminated_plate_zigzag_buckling(
+        _buckling_document(), modes=1).mode_count == 0
+    for bad in (0, 21, 2.5, "3"):
+        with pytest.raises(ModelValidationError) as info:
+            solve_laminated_plate_zigzag_buckling(_buckling_document(),
+                                                 modes=bad)
+        assert info.value.code == "invalid_value"
+
+
+def test_buckling_analysis_block_validation():
+    for bad, code, path in (
+            ({"type": "static"}, "unsupported_analysis", "/analysis/type"),
+            ({"type": "buckling", "modes": 0}, "invalid_value",
+             "/analysis/modes"),
+            ({"type": "buckling", "modes": 21}, "invalid_value",
+             "/analysis/modes"),
+            ({"type": "buckling", "modes": 2.5}, "invalid_value",
+             "/analysis/modes"),
+            ({"type": "buckling", "modes": "3"}, "invalid_type",
+             "/analysis/modes"),
+            ({"type": "buckling", "extra": 1}, "unknown_field",
+             "/analysis/extra")):
+        with pytest.raises(ModelValidationError) as info:
+            validate_laminated_plate_zz_buckling_model(
+                _buckling_document(analysis=bad))
+        assert (info.value.code, info.value.path) == (code, path)
+
+
+def test_buckling_loads_validation():
+    for overrides, code, path in (
+            ({"loads": {}}, "missing_field", "/loads/compression_nx"),
+            ({"loads": {"compression_nx": 0.0}}, "invalid_value",
+             "/loads/compression_nx"),
+            ({"loads": {"compression_nx": -1.0}}, "invalid_value",
+             "/loads/compression_nx"),
+            ({"loads": {"compression_nx": 1.0, "extra": 1}}, "unknown_field",
+             "/loads/extra")):
+        with pytest.raises(ModelValidationError) as info:
+            validate_laminated_plate_zz_buckling_model(
+                _buckling_document(**overrides))
+        assert (info.value.code, info.value.path) == (code, path)
+
+
+def test_buckling_rejects_nonzero_prescribed_and_density():
+    with pytest.raises(ModelValidationError) as info:
+        validate_laminated_plate_zz_buckling_model(_buckling_document(
+            supports={"bending": "hard_simply_supported",
+                      "inplane_mount": "prescribed_only",
+                      "prescribed": {"10": {"ux0": 0.5}}}))
+    assert (info.value.code, info.value.path) == (
+        "unsupported_constraint", "/supports/prescribed/10/ux0")
+    # the 1.17 model block is the 1.15 envelope: no density is accepted
+    with pytest.raises(ModelValidationError) as info:
+        validate_laminated_plate_zz_buckling_model(_buckling_document(
+            model={"lx": 4.0, "ly": 1.0, "nx": 8, "ny": 2,
+                   "material": _modal_material(LAYUPS["0100"])}))
+    assert (info.value.code, info.value.path) == (
+        "unknown_field", "/model/material/plies/0/density")
+    # the fixture path guards the prescribed-zero rule
+    with pytest.raises(ModelValidationError):
+        _solve_zigzag_buckling(
+            {"lx": 4.0, "ly": 1.0, "nx": 4, "ny": 1,
+             "material": _battery_material(LAYUPS["0100"]),
+             "orientation": None},
+            {"bending": None, "inplane_mount": "prescribed_only",
+             "prescribed": {"0": {"w": 0.5}}}, {"compression_nx": 1.0}, 3)
+
+
+def test_buckling_schema_version_boundaries():
+    with pytest.raises(ModelValidationError) as info:
+        validate_laminated_plate_zz_buckling_model(_buckling_document(
+            schema_version="1.16"))
+    assert (info.value.code, info.value.path) == (
+        "unsupported_schema", "/schema_version")
+    with pytest.raises(ModelValidationError) as info:
+        validate_laminated_plate_zz_model(_buckling_document(
+            schema_version="1.17", analysis={"type": "static"}))
+    assert info.value.code == "unsupported_schema"
+
+
+def test_buckling_mesh_cap_rejects_nx_92():
+    with pytest.raises(ModelValidationError) as info:
+        validate_laminated_plate_zz_buckling_model(_buckling_document(
+            model={"lx": 4.0, "ly": 1.0, "nx": 92, "ny": 1,
+                   "material": _battery_material(LAYUPS["0100"])}))
+    assert (info.value.code, info.value.path) == ("size_limit", "/model")
+
+
+def test_buckling_schema_file_shape():
+    schema_path = ROOT / "schemas" / "model-v1.17.json"
+    if not schema_path.exists():
+        pytest.skip("schemas ship in the sdist only")
+    schema = json.loads(schema_path.read_text())
+    assert schema["properties"]["schema_version"]["const"] == "1.17"
+    assert schema["properties"]["problem_type"]["const"] == "laminated_plate_zz"
+    assert set(schema["required"]) == {
+        "schema_version", "problem_type", "units", "model", "supports",
+        "loads", "analysis"}
+    plies = schema["properties"]["model"]["properties"]["material"][
+        "properties"]["plies"]
+    assert "density" not in plies["items"]["required"]
+    assert plies["items"]["properties"]["angle_deg"]["enum"] == [0, 90]
+    analysis = schema["properties"]["analysis"]["properties"]
+    assert analysis["type"]["const"] == "buckling"
+    assert analysis["modes"]["maximum"] == 20
+    assert analysis["modes"]["default"] == 3
+    loads = schema["properties"]["loads"]
+    assert loads["required"] == ["compression_nx"]
+    assert loads["properties"]["compression_nx"]["exclusiveMinimum"] == 0
+    assert loads["additionalProperties"] is False
+    # the declaration-face fix: the published enums are the accepted set
+    supports = schema["properties"]["supports"]["properties"]
+    assert supports["bending"]["enum"] == ["hard_simply_supported"]
+    assert supports["inplane_mount"]["enum"] == ["minimal", "prescribed_only"]
+    assert "ux0 may be fixed on the x = 0 column only" in schema["description"]
+
+
+# --- ANF-033 declaration-face fix: the classifier rows and the load path ---
+#
+# Two gaps of the first cut (public #144), found while preparing PR C:
+# the classifier read the j = 0 / j = ny w rows, which every schema bending
+# rule pins, and the force-controlled end loads can land on fixed DOFs.
+
+def test_buckling_pattern_mounted_bending_modes_are_not_mislabelled():
+    """A pattern-mounted plate with bending-dominated modes classifies nothing.
+
+    This 6x4 plate (a/h = 4) carries modes above the 0.2 w share.  The first
+    cut ran ``np.corrcoef`` on the two pinned zero rows (NaN, with the
+    RuntimeWarning leaking), ``NaN < 0.8`` is False, and the half-wave count
+    of a zero row is one by default -- so every such mode became ``m = 1``:
+    the solve returned ``mode_count = 1, half_waves = (1,), truncated`` with
+    the label read off a zero profile (measured before the fix: N_cr 0.3202
+    reported as the only m = 1).  The classifier is the strip calibre; the
+    honest result on a declaration is the empty-truncated one, with the
+    ``buckling_unclassifiable_modes`` diagnostic saying that bending modes
+    were present and could not be labelled.
+    """
+    pytest.importorskip("scipy.linalg")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        result = solve_laminated_plate_zigzag_buckling(_buckling_document(
+            model={"lx": 4.0, "ly": 4.0, "nx": 6, "ny": 4,
+                   "material": _battery_material(LAYUPS["0100"])}))
+    assert result.mode_count == 0
+    assert result.half_waves == ()
+    assert result.truncated is True
+    assert result.diagnostics == ("buckling_truncated",
+                                  "buckling_unclassifiable_modes")
+    assert result.critical_loads.shape == (0,)
+    assert result.modes.shape == (len(result.dof_labels), 0)
+    assert result.residuals.shape == (0,)
+    # the pre-buckling leg still runs and closes on this face
+    assert result.preload_residual <= 1e-8
+    assert np.isfinite(result.prebuckling_ply_stresses).all()
+
+
+def test_buckling_half_wave_count_of_a_zero_row_is_one_by_default():
+    """Why the classifier guards the rows before counting half-waves.
+
+    A row profile counts its sign changes above 0.05 of its own maximum;
+    an all-zero row has none and returns one -- a pinned row would label
+    every mode ``m = 1``.  The guard's discriminator is the zero range.
+    """
+    assert _zigzag_half_waves(np.sin(np.linspace(0.0, math.pi, 9))) == 1
+    assert _zigzag_half_waves(np.sin(np.linspace(0.0, 2.0 * math.pi, 9))) == 2
+    zero = np.zeros(9)
+    assert _zigzag_half_waves(zero) == 1
+    assert float(np.ptp(zero)) == 0.0
+
+
+def test_buckling_rejects_supports_that_block_the_compression():
+    """``ux0`` may be fixed on the x = 0 column only (the load path of 1.17).
+
+    ``compression_nx`` enters as end-line loads on the ux basis of the
+    ``x = lx`` column and the pre-buckling state is ``u_x = eps_0 x``: a
+    fixed ``ux0`` anywhere off ``x = 0`` turns part of the declared
+    compression into a reaction (measured before the fix on a simply
+    supported 10x10 plate: ``edge_fixed`` left sigma_0 26% off the uniform
+    state and reported N_cr 10.7% high; ``clamped`` dropped the whole load).
+    """
+    base = {"bending": "hard_simply_supported", "inplane_mount": "minimal"}
+    # the 8x2 contract model: node = j * 9 + i, so 8 and 17 are the loaded
+    # column (i = nx) and 10 is an interior node (i = 2)
+    for supports, path in (
+            ({"bending": "clamped", "inplane_mount": "minimal"},
+             "/supports/bending"),
+            ({"bending": "hard_simply_supported", "inplane_mount": "edge_fixed"},
+             "/supports/inplane_mount"),
+            ({**base, "prescribed": {"8": {"ux0": 0.0}}},
+             "/supports/prescribed/8/ux0"),
+            ({**base, "prescribed": {"17": {"ux0": 0.0}}},
+             "/supports/prescribed/17/ux0"),
+            ({**base, "prescribed": {"10": {"ux0": 0.0}}},
+             "/supports/prescribed/10/ux0")):
+        with pytest.raises(ModelValidationError) as info:
+            validate_laminated_plate_zz_buckling_model(
+                _buckling_document(supports=supports))
+        assert (info.value.code, info.value.path) == (
+            "unsupported_constraint", path)
+    # compatible anchors: the x = 0 column (ux0 = 0 in the uniform state),
+    # the higher ux basis functions anywhere, and uy / w prescriptions
+    for prescribed in ({"9": {"ux0": 0.0}},
+                       {"18": {"ux0": 0.0, "uy1": 0.0}},
+                       {"17": {"ux1": 0.0}},
+                       {"10": {"w": 0.0, "uy0": 0.0}}):
+        spec = validate_laminated_plate_zz_buckling_model(_buckling_document(
+            supports={**base, "prescribed": prescribed}))
+        assert dict(spec.supports["prescribed"]) == prescribed
+
+
+def test_buckling_compatible_anchor_keeps_the_uniform_prebuckling_state():
+    """An x = 0 anchor realizes the declared compression exactly.
+
+    The minimal mount fixes ``ux0`` at one x = 0 node only; a second anchor
+    on that column (and a higher-basis pin on the loaded column) leaves the
+    recovered per-ply sigma_0 on the analytic uniform state.
+    """
+    pytest.importorskip("scipy.linalg")
+    material = _battery_material(LAYUPS["0100"])
+    laminate = _laminate_from(material)
+    strain0 = -1.0 / sum(laminate.rotated(ply)[0, 0] * (top - bottom)
+                         for ply, bottom, top in laminate.levels())
+    analytic = np.array([laminate.rotated(ply)[0, 0] * strain0
+                         for ply, _, _top in laminate.levels()])
+    result = solve_laminated_plate_zigzag_buckling(_buckling_document(
+        supports={"bending": "hard_simply_supported", "inplane_mount": "minimal",
+                  "prescribed": {"9": {"ux0": 0.0}, "17": {"ux1": 0.0}}}))
+    deviation = float(np.max(np.abs(
+        result.prebuckling_ply_stresses / analytic[None, :] - 1.0)))
+    assert deviation <= 1e-9
+
+
+def _free_rows_supports(nx, ny):
+    """Strip-calibre rows on a plate: w pinned on both x-end columns, the
+    long edges free, the battery's minimal in-plane mount."""
+    prescribed = {}
+    for j in range(ny + 1):
+        for i in (0, nx):
+            prescribed[str(j * (nx + 1) + i)] = {"w": 0.0}
+    prescribed["0"].update({"ux0": 0.0, "uy0": 0.0})
+    prescribed[str(nx)].update({"uy0": 0.0})
+    return {"bending": None, "inplane_mount": "prescribed_only",
+            "prescribed": prescribed}
+
+
+def _si_plate_document(s_L, s_E, compression):
+    """A 0.4 x 0.3 m [0/90/0] plate (3 x 2 mm plies, E1 25 GPa) expressed
+    in SI units (s_L = s_E = 1) or in the battery's normalized units
+    (length in the 6 mm total thickness, modulus in E1)."""
+    def ply(angle):
+        return {"angle_deg": angle, "thickness": 0.002 / s_L,
+                "material": {"kind": "orthotropic",
+                             "young_modulus_1": 25e9 / s_E,
+                             "young_modulus_2": 1e9 / s_E,
+                             "poisson_ratio_12": 0.25,
+                             "shear_modulus_12": 0.5e9 / s_E},
+                "transverse_shear_13": 0.5e9 / s_E,
+                "transverse_shear_23": 0.2e9 / s_E}
+    return {"schema_version": "1.17", "problem_type": "laminated_plate_zz",
+            "units": {"length": "m", "force": "N", "stress": "Pa"},
+            "model": {"lx": 0.4 / s_L, "ly": 0.3 / s_L, "nx": 8, "ny": 6,
+                      "material": {"kind": "laminate",
+                                   "plies": [ply(a) for a in (0, 90, 0)]}},
+            "supports": {"bending": "hard_simply_supported",
+                         "inplane_mount": "minimal"},
+            "loads": {"compression_nx": compression / (s_E * s_L)},
+            "analysis": {"type": "buckling", "modes": 3}}
+
+
+@pytest.mark.parametrize(("s_L", "s_E"), [(1.0, 1.0), (0.006, 25e9)],
+                         ids=["si", "normalized"])
+def test_buckling_share_does_not_follow_the_length_unit(s_L, s_E):
+    """The ghost filter's w share is unit-invariant.
+
+    ``ux_k`` and ``uy_k`` are the coefficients of ``z^k`` (length^(1-k)),
+    so a plain Euclidean share reads every mode of a realistic SI plate
+    as a ghost: the classified capability would exist in the battery's
+    normalized units only (h = 1).  The share is evaluated on
+    thickness-normalized coefficients, so the same physical plate gives
+    the same classification in both unit systems -- on the free rows the
+    classifier reads (internal entry) and on the pattern-mounted
+    declaration face (the honest empty result, both diagnostics).
+    """
+    pytest.importorskip("scipy.linalg")
+    document = _si_plate_document(s_L, s_E, 1000.0)
+    spec = validate_laminated_plate_zz_buckling_model(document)
+    free_rows = _solve_zigzag_buckling(
+        spec.model, _free_rows_supports(8, 6), spec.loads, 3)
+    assert free_rows.half_waves == (1, 2, 3)
+    assert free_rows.spurious_mode_count == 0
+    assert free_rows.diagnostics == ()
+    # N/m in both unit systems
+    assert free_rows.critical_loads * (s_E * s_L) == pytest.approx(
+        [57543.491, 228518.532, 507590.457], rel=1e-6)
+    declared = solve_laminated_plate_zigzag_buckling(document)
+    assert declared.mode_count == 0
+    assert declared.truncated
+    assert declared.diagnostics == ("buckling_truncated",
+                                    "buckling_unclassifiable_modes")
+    assert declared.spurious_mode_count == 671
+
+
+# --- ANF-033 PR C: versioned buckling result artifacts (schema 1.17) --------
+
+def test_buckling_artifact_round_trip(tmp_path):
+    """Save and load a 1.17 buckling artifact; every field survives.
+
+    The pattern-mounted declaration face returns the empty-truncated result
+    (the classifier reads rows the bending rule pins), so ``mode_count 0``
+    is the common artifact: the three mode arrays are empty and round-trip
+    as zero-size float64 members, and the envelope -- ``compression_nx``
+    included -- revalidates to the same input hash.
+    """
+    pytest.importorskip("scipy.linalg")
+    from anf.zigzag import (load_zigzag_buckling_result,
+                            save_zigzag_buckling_result)
+    result = solve_laminated_plate_zigzag_buckling(_buckling_document())
+    assert result.mode_count == 0
+    directory = save_zigzag_buckling_result(result, tmp_path,
+                                            "buckling-result")
+    assert sorted(path.name for path in directory.iterdir()) == [
+        "arrays.npz", "manifest.json"]
+    restored = load_zigzag_buckling_result(directory)
+    assert restored.input_hash == result.input_hash
+    assert restored.mode_count == result.mode_count
+    assert restored.half_waves == result.half_waves == ()
+    assert restored.spurious_mode_count == result.spurious_mode_count
+    assert restored.truncated == result.truncated is True
+    assert restored.diagnostics == result.diagnostics
+    assert restored.preload_residual == result.preload_residual
+    assert restored.dof_labels == result.dof_labels
+    assert restored.versions == result.versions
+    assert restored.verification_status == result.verification_status
+    assert restored.model.schema_version == "1.17"
+    for name in ("critical_loads", "modes", "residuals",
+                 "prebuckling_ply_stresses"):
+        assert np.array_equal(getattr(restored, name), getattr(result, name))
+    assert restored.critical_loads.shape == (0,)
+    assert restored.modes.shape == (len(result.dof_labels), 0)
+    assert restored.residuals.shape == (0,)
+    assert restored.prebuckling_ply_stresses.shape == (
+        result.mesh.element_count, result.mesh.ply_count)
+    for name in ("critical_loads", "modes", "residuals"):
+        assert getattr(restored, name).flags.writeable is False
+    manifest = json.loads((directory / "manifest.json").read_text())
+    assert set(manifest) == {
+        "schema_version", "kind", "model", "input_hash", "mode_count",
+        "half_waves", "spurious_mode_count", "truncated",
+        "preload_residual", "diagnostics", "versions", "dof_labels",
+        "arrays", "arrays_sha256"}
+    assert manifest["kind"] == "buckling_result"
+    assert (manifest["mode_count"], manifest["half_waves"]) == (0, [])
+    assert manifest["model"]["loads"] == {"compression_nx": 1.0}
+    assert manifest["dof_labels"][0] == "node0/ux0"
+    assert sorted(np.load(directory / "arrays.npz").files) == [
+        "critical_loads", "modes", "prebuckling_ply_stresses", "residuals"]
+
+
+def test_buckling_artifact_rejects_fixture_results(tmp_path):
+    """Internal-entry fixtures carry no declaration and cannot publish."""
+    pytest.importorskip("scipy.linalg")
+    from anf.zigzag import ZigZagBucklingArtifactError
+    from anf.zigzag import save_zigzag_buckling_result
+    result = _solve_zigzag_buckling(
+        {"lx": 4.0, "ly": 1.0, "nx": 4, "ny": 1,
+         "material": _battery_material(LAYUPS["0100"]), "orientation": None},
+        _strip_supports(4), {"compression_nx": 1.0}, 3)
+    assert result.model is None
+    with pytest.raises(ZigZagBucklingArtifactError):
+        save_zigzag_buckling_result(result, tmp_path, "fixture")
+    assert not (tmp_path / "fixture").exists()      # nothing left behind
+    for bad in ("../escape", "a/b", "", ".", ".."):
+        with pytest.raises(ZigZagBucklingArtifactError):
+            save_zigzag_buckling_result(result, tmp_path, bad)
+
+
+def _classified_fixture():
+    """A classified strip result carrying a validated declaration.
+
+    The battery's configuration (a/h = 10, nx = 12, free end rows) is not
+    declarable -- the declaration face pins the rows the classifier reads
+    -- so the reader's non-empty branch is exercised with a fixture solved
+    through the internal entry that carries the envelope of the matching
+    schema 1.17 strip declaration and its canonical input hash, attached
+    the way the public entry attaches them.  The envelope is the
+    declaration's (pattern-mounted); the arrays are the strip's.
+    """
+    document = _buckling_document(model={
+        "lx": 10.0, "ly": 1.0, "nx": 12, "ny": 1,
+        "material": _battery_material(LAYUPS["0100"])})
+    spec = validate_laminated_plate_zz_buckling_model(document)
+    result = _solve_zigzag_buckling(
+        spec.model, _strip_supports(12), spec.loads, spec.modes,
+        input_hash=canonical_laminated_plate_zz_buckling_input_hash(spec))
+    object.__setattr__(result, "model", spec)
+    return result
+
+
+def test_buckling_artifact_round_trip_of_a_classified_fixture(tmp_path):
+    """The reader's non-empty branch: three labelled modes survive."""
+    pytest.importorskip("scipy.linalg")
+    from anf.zigzag import load_zigzag_buckling_result
+    from anf.zigzag import save_zigzag_buckling_result
+    result = _classified_fixture()
+    assert result.half_waves == (1, 2, 3)
+    directory = save_zigzag_buckling_result(result, tmp_path, "strip")
+    restored = load_zigzag_buckling_result(directory)
+    assert restored.input_hash == result.input_hash
+    assert restored.half_waves == (1, 2, 3)
+    assert restored.mode_count == 3
+    assert restored.truncated is False
+    assert restored.diagnostics == ()
+    assert restored.spurious_mode_count == result.spurious_mode_count
+    assert restored.critical_loads.shape == (3,)
+    assert restored.modes.shape == (len(result.dof_labels), 3)
+    assert restored.residuals.shape == (3,)
+    for name in ("critical_loads", "modes", "residuals",
+                 "prebuckling_ply_stresses"):
+        assert np.array_equal(getattr(restored, name), getattr(result, name))
+    for name in ("critical_loads", "modes", "residuals"):
+        assert getattr(restored, name).flags.writeable is False
+    manifest = json.loads((directory / "manifest.json").read_text())
+    assert (manifest["mode_count"], manifest["half_waves"]) == (3, [1, 2, 3])
+    assert manifest["arrays"]["modes"]["shape"] == [
+        len(result.dof_labels), 3]
+
+
+@pytest.mark.parametrize(("name", "message"), [
+    ("critical_loads", "critical loads must be positive"),
+    ("residuals", "eigenpair residuals must be nonnegative"),
+])
+def test_buckling_artifact_rejects_impossible_classified_values(
+        name, message, tmp_path):
+    """Digest-consistent rewrites of a classified artifact.
+
+    A non-positive critical load or a negative residual cannot come from
+    the solver; the reader's value checks catch them although the array
+    digest was refreshed.
+    """
+    pytest.importorskip("scipy.linalg")
+    from anf.zigzag import ZigZagBucklingArtifactError
+    from anf.zigzag import load_zigzag_buckling_result
+    from anf.zigzag import save_zigzag_buckling_result
+    root = tmp_path / name
+    root.mkdir()
+    directory = save_zigzag_buckling_result(_classified_fixture(),
+                                            root, "strip")
+    _rewrite_arrays(name, lambda array: -array)(directory)
+    with pytest.raises(ZigZagBucklingArtifactError) as info:
+        load_zigzag_buckling_result(directory)
+    assert message in str(info.value)
+
+
+def _tampered_buckling_artifact(tmp_path, mutate):
+    """Save one artifact, mutate it, return the directory."""
+    from anf.zigzag import save_zigzag_buckling_result
+    result = solve_laminated_plate_zigzag_buckling(_buckling_document())
+    directory = save_zigzag_buckling_result(result, tmp_path,
+                                            "buckling-result")
+    mutate(directory)
+    return directory
+
+
+def _rewrite_manifest(directory, **changes):
+    """Edit manifest.json fields in place."""
+    path = directory / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest.update(changes)
+    path.write_text(json.dumps(manifest, indent=2) + "\n")
+
+
+def _drop_manifest_field(field):
+    def mutate(directory):
+        path = directory / "manifest.json"
+        manifest = json.loads(path.read_text())
+        del manifest[field]
+        path.write_text(json.dumps(manifest, indent=2) + "\n")
+    return mutate
+
+
+def _replace_manifest_text(old, new):
+    def mutate(directory):
+        path = directory / "manifest.json"
+        path.write_text(path.read_text().replace(old, new, 1))
+    return mutate
+
+
+def _rewrite_arrays(name, mutate_array):
+    """Replace one array member and refresh the manifest digest.
+
+    This tamperer recomputes ``arrays_sha256``, so the digest gate passes
+    and the reader's own checks are what must catch the change.
+    """
+    from hashlib import sha256
+    from io import BytesIO
+
+    def mutate(directory):
+        path = directory / "arrays.npz"
+        arrays = dict(np.load(path))
+        arrays[name] = mutate_array(arrays[name])
+        stream = BytesIO()
+        np.savez_compressed(stream, **arrays)
+        data = stream.getvalue()
+        path.write_bytes(data)
+        _rewrite_manifest(directory,
+                          arrays_sha256=sha256(data).hexdigest())
+    return mutate
+
+
+@pytest.mark.parametrize(("label", "mutate", "message"), [
+    ("digest",
+     lambda d: (d / "arrays.npz").write_bytes(b"tampered"),
+     "array digest does not match the manifest"),
+    ("schema_version",
+     _replace_manifest_text('"1.17"', '"1.6"'),
+     "unsupported zig-zag buckling result schema"),
+    ("kind",
+     _replace_manifest_text('"buckling_result"', '"modal_result"'),
+     "incomplete zig-zag buckling manifest"),
+    ("missing_field", _drop_manifest_field("preload_residual"),
+     "incomplete zig-zag buckling manifest"),
+    ("unexpected_entry",
+     lambda d: (d / "extra.txt").write_text("x"),
+     "unexpected zig-zag buckling artifact entries"),
+    ("labels",
+     _replace_manifest_text('"node0/ux0"', '"node0/w"'),
+     "DOF label order does not match the declared mesh"),
+    ("input_hash",
+     _replace_manifest_text('"input_hash": "', '"input_hash": "0'),
+     "input hash does not match the model"),
+    ("half_waves", lambda d: _rewrite_manifest(d, half_waves=[1]),
+     "invalid half-wave numbers"),
+    ("diagnostics", lambda d: _rewrite_manifest(d, diagnostics=["bogus"]),
+     "invalid diagnostics"),
+    ("truncated", lambda d: _rewrite_manifest(d, truncated="yes"),
+     "invalid truncation flag"),
+    ("preload_residual",
+     lambda d: _rewrite_manifest(d, preload_residual=-1.0),
+     "invalid preload residual"),
+    ("spurious", lambda d: _rewrite_manifest(d, spurious_mode_count=-1),
+     "invalid spurious-mode count"),
+    ("versions", lambda d: _rewrite_manifest(d, versions={"anf": 1}),
+     "invalid version record"),
+    ("prebuckling_sign",
+     _rewrite_arrays("prebuckling_ply_stresses", lambda a: -a),
+     "pre-buckling stresses must be compressive"),
+    ("prebuckling_nan",
+     _rewrite_arrays("prebuckling_ply_stresses",
+                     lambda a: np.full_like(a, np.nan)),
+     "zig-zag buckling arrays must be finite"),
+    ("prebuckling_shape",
+     _rewrite_arrays("prebuckling_ply_stresses", lambda a: a[:, :1]),
+     "NPY dtype, order or shape does not match the model"),
+])
+def test_buckling_artifact_tamper_negative(label, mutate, message, tmp_path):
+    pytest.importorskip("scipy.linalg")
+    from anf.zigzag import ZigZagBucklingArtifactError
+    from anf.zigzag import load_zigzag_buckling_result
+    with pytest.raises(ZigZagBucklingArtifactError) as info:
+        load_zigzag_buckling_result(
+            _tampered_buckling_artifact(tmp_path, mutate))
+    assert message in str(info.value)
+
+
+def test_buckling_results_schema_file_and_inventory():
+    schema_path = ROOT / "schemas" / "buckling-results-v1.17.json"
+    if not schema_path.exists():
+        pytest.skip("schemas ship in the sdist only")
+    schema = json.loads(schema_path.read_text())
+    assert schema["properties"]["schema_version"]["const"] == "1.17"
+    assert schema["properties"]["kind"]["const"] == "buckling_result"
+    assert set(schema["required"]) == {
+        "schema_version", "kind", "model", "input_hash", "mode_count",
+        "half_waves", "spurious_mode_count", "truncated",
+        "preload_residual", "diagnostics", "versions", "dof_labels",
+        "arrays", "arrays_sha256"}
+    assert set(schema["properties"]["arrays"]["required"]) == {
+        "critical_loads", "modes", "residuals", "prebuckling_ply_stresses"}
+    assert schema["properties"]["diagnostics"]["items"]["enum"] == [
+        "buckling_truncated", "buckling_unclassifiable_modes"]
+    assert schema["properties"]["dof_labels"]["items"]["type"] == "string"
+    inventory = json.loads(
+        (ROOT / ".github" / "workflows" / "release-files.json").read_text())
+    for name in ("schemas/model-v1.17.json",
+                 "schemas/buckling-results-v1.17.json"):
         assert name in inventory["source_distribution"]

@@ -52,8 +52,10 @@ from .materials import voigt_rotations
 from .model import (
     ModelValidationError,
     _zigzag_pattern_fixed,
+    canonical_laminated_plate_zz_buckling_input_hash,
     canonical_laminated_plate_zz_input_hash,
     canonical_laminated_plate_zz_modal_input_hash,
+    validate_laminated_plate_zz_buckling_model,
     validate_laminated_plate_zz_model,
     validate_laminated_plate_zz_modal_model,
 )
@@ -64,11 +66,16 @@ __all__ = [
     "ZigZagLayout",
     "PlateZigZagResult",
     "PlateZigZagModalResult",
+    "PlateZigZagBucklingResult",
     "ZZField",
+    "ZigZagBucklingSolveError",
     "solve_laminated_plate_zigzag",
     "solve_laminated_plate_zigzag_modal",
+    "solve_laminated_plate_zigzag_buckling",
     "save_zigzag_modal_result",
     "load_zigzag_modal_result",
+    "save_zigzag_buckling_result",
+    "load_zigzag_buckling_result",
     "recover_zz_field",
     "transverse_shear_profile",
     "zigzag_element",
@@ -1324,3 +1331,821 @@ def load_zigzag_modal_result(directory):
             zlib.error) as error:
         raise ZigZagModalArtifactError(
             f"invalid zig-zag modal result artifact: {error}") from error
+
+
+# --- ANF-033 (D47): linear buckling of the zig-zag plate, schema 1.17 --------
+#
+# The buckling surface carries the geometric-stiffness companion assembly
+# of :func:`zigzag_element` and the force-controlled pre-buckling path.
+# The pre-buckling idealization of the schema 1.17 caliber is the
+# y-symmetric uniform membrane state: the consistent end-line loads of the
+# declared compression are applied with uy == 0 (the plane-strain strip of
+# the reference, v = 0), the recovered per-ply sigma_x0 rebuilds K_G, and
+# the buckling eigenproblem K phi = lambda (-K_G) phi runs on the
+# *declared* supports with uy free -- the u_y,x geometric term is a
+# general-plate physics path (design record D47-4).  The error family
+# follows the schema 1.6 chassis (:mod:`anf.stability`) codes; the
+# classifier (ghost filter, y symmetry, half-wave count) maps the
+# ascending buckling spectrum onto the m = 1..modes of the battery.  The
+# classifier is the strip calibre: it reads the j = 0 and j = ny w rows,
+# which every schema bending rule pins, so a declaration returns the
+# honest empty-truncated result (``buckling_unclassifiable_modes`` when
+# bending-dominated modes are present) and the classified capability is
+# the battery's, through the internal entry.
+
+
+# Classifier thresholds of the buckling battery (design record D47-4): the
+# thickness-normalized w share of a classified mode exceeds 0.2 (the
+# membrane ghosts stay below), the bottom/top-row w(x) correlation of a
+# y-symmetric mode exceeds 0.8, and the half-wave count thresholds |w|
+# below 0.05 of max|w|.
+_BUCKLING_GHOST_SHARE = 0.2
+_BUCKLING_SYMMETRY_CORRELATION = 0.8
+_BUCKLING_HALF_WAVE_FRACTION = 0.05
+# Modes below this geometric-energy level of the free spectrum carry no
+# compressive geometric work and cannot buckle (the zero geometric tail
+# of eigh(G, K); the private round-1/2 machine used the same floor).
+_BUCKLING_MU_FLOOR = 1e-14
+# Generalized eigenpair residual gate (010 exact form): the thin strips
+# pencil-condition the buckling system like the modal one; the battery
+# measures <= 4.9e-8 against this limit.
+_BUCKLING_RESIDUAL_LIMIT = 2e-7
+
+
+def zigzag_element_geometric(width, height, laminate, layer_sigmas):
+    """Geometric-stiffness element ``K_G = int sigma_x0(z) G^T G dV``.
+
+    ``G`` collects the three x-gradients of the zig-zag kinematics
+    ``(u_x,x; u_y,x; w,x)``: the membrane x-gradients of the ux and uy
+    through-thickness bases (their values, not their slopes) and the
+    in-plane x-gradient of ``w``.  ``layer_sigmas`` is one pre-buckling
+    ``sigma_x0`` per ply; its profile is constant within a ply and the
+    sign convention is stress-like (compression negative, so ``K_G`` is
+    negative semidefinite under compression).  The integration follows
+    :func:`zigzag_element` exactly (2x2 Gauss in-plane and 4-point Gauss
+    per layer on the same measure) -- the companion-assembly convention
+    of :func:`zigzag_element_mass` with the weight swapped for sigma_x0.
+    """
+    ply_count = len(laminate.plies)
+    basis = zigzag_basis(ply_count, laminate.thickness)[0]
+    per_node = 2 * (ply_count + _GLOBAL_POWERS - 1) + 1
+    side = ply_count + _GLOBAL_POWERS - 1
+    size = 4 * per_node
+    element = np.zeros((size, size))
+    xy_points, xy_weights = np.polynomial.legendre.leggauss(_XY_GAUSS)
+    z_points, z_weights = np.polynomial.legendre.leggauss(_Z_GAUSS)
+    for layer, (_, lower, upper) in enumerate(laminate.levels()):
+        sigma = layer_sigmas[layer]
+        span = (upper - lower) / 2.0
+        centre = (upper + lower) / 2.0
+        for zeta, weight_z in zip(z_points, z_weights):
+            z = centre + span * zeta
+            values = np.array([_poly_eval(basis[index].get(
+                layer, np.zeros(0)), z) for index in range(side)])
+            for xi, weight_xi in zip(xy_points, xy_weights):
+                for eta, weight_eta in zip(xy_points, xy_weights):
+                    d_x = _SIGNS_X * (1.0 + _SIGNS_Y * eta) / (2.0 * width)
+                    gradient = np.zeros((3, size))
+                    for node in range(4):
+                        x_base = node * per_node
+                        y_base = x_base + side
+                        w_base = y_base + side
+                        gradient[0, x_base:x_base + side] = d_x[node] * values
+                        gradient[1, y_base:y_base + side] = d_x[node] * values
+                        gradient[2, w_base] = d_x[node]
+                    measure = (weight_xi * weight_eta * width * height / 4.0
+                               * weight_z * span)
+                    element += measure * sigma * (gradient.T @ gradient)
+    return element
+
+
+class ZigZagBucklingSolveError(ArithmeticError):
+    """A stable machine diagnostic for a failed zig-zag buckling solve.
+
+    The code vocabulary follows the schema 1.6 ``BucklingError`` family
+    (:mod:`anf.stability`, the chassis semantics): ``backend_unavailable``,
+    ``buckling_no_free_dofs``, ``unstable_preload_model`` (the pre-buckling
+    solve failed), ``non_finite_geometric`` / ``asymmetric_geometric`` (the
+    geometric stiffness guards), ``buckling_mechanism`` (the free stiffness
+    is singular or not positive definite -- a supported model with a
+    zero-energy mode trips here, the 032 §13 path), ``buckling_not_converged``
+    (the eigenpair residual gate) and ``buckling_no_positive_factor`` (no
+    mode of the spectrum carries geometric work).
+    """
+
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(message)
+
+
+@dataclass(frozen=True, slots=True)
+class PlateZigZagBucklingResult:
+    """Linear buckling result of a zig-zag laminated plate (schema 1.17).
+
+    ``critical_loads`` holds the critical compressive line load ``N_cr``
+    per classified mode (the declared ``compression_nx`` times the
+    positive load factor; a declared ``1.0`` returns the load directly),
+    ``half_waves`` the ``m`` of each (the bottom-row ``w(x)`` half-wave
+    count under the ``0.05 * max|w|`` threshold convention) and ``modes``
+    the mode shapes in the full-layout DOF order with the family sign
+    convention (the largest component in magnitude is positive).
+    ``spurious_mode_count`` is the leading membrane-ghost prefix of the
+    ascending buckling spectrum (thickness-normalized w share below 0.2,
+    counted before the first classified mode -- the buckling form of the
+    032 prefix semantics); ``truncated`` is True when not every
+    ``m = 1..modes`` was classified.  ``diagnostics`` carries
+    ``buckling_truncated`` then, when modes above the ghost share were
+    skipped because the classifier's ``j = 0`` / ``j = ny`` rows carry no
+    free w (every schema 1.17 bending rule pins the boundary w ring, so a
+    declaration never classifies), ``buckling_unclassifiable_modes``.
+    ``residuals`` carries the per-mode
+    generalized eigenpair residual
+    ``||K phi - lambda G phi|| / (||K phi|| + lambda ||G phi||)``.
+    ``prebuckling_ply_stresses`` is the per-element per-ply ``sigma_x0``
+    recovered from the pre-buckling solve and ``preload_residual`` the
+    relative residual of that solve.  ``model`` is the validated
+    declaration of the public entry (None on internal-entry fixtures,
+    which carry hand-built normalized inputs);
+    :func:`save_zigzag_buckling_result` requires it.  ``verification_status``
+    stays ``solved_unverified``.
+    """
+
+    mesh: ZigZagLayout
+    laminate: Laminate
+    ply_angles_deg: tuple
+    half_waves: tuple
+    critical_loads: np.ndarray
+    modes: np.ndarray
+    dof_labels: tuple
+    residuals: np.ndarray
+    spurious_mode_count: int
+    truncated: bool
+    preload_residual: float
+    prebuckling_ply_stresses: np.ndarray
+    diagnostics: tuple
+    versions: dict
+    input_hash: str
+    model: object = None
+    verification_status: str = "solved_unverified"
+
+    @property
+    def mode_count(self):
+        """Number of classified modes returned."""
+        return len(self.critical_loads)
+
+    def __post_init__(self):
+        count = len(self.critical_loads)
+        if self.modes.shape != (len(self.dof_labels), count):
+            raise ValueError("mode dimensions do not match the DOF labels")
+        if not all(len(values) == count for values in
+                   (self.half_waves, self.residuals)):
+            raise ValueError("buckling result arrays must have the same length")
+        if not all(np.isfinite(values).all() for values in
+                   (self.critical_loads, self.modes, self.residuals)):
+            raise ValueError("buckling result values must be finite")
+        if not (self.critical_loads > 0.0).all():
+            raise ValueError("buckling critical loads must be positive")
+        if not np.all(np.diff(self.half_waves) > 0):
+            raise ValueError("half-wave numbers must be ascending")
+        if not (math.isfinite(self.preload_residual)
+                and self.preload_residual >= 0.0):
+            raise ValueError("the preload residual must be finite and non-negative")
+
+
+def _zigzag_half_waves(profile):
+    """Half-wave count of one ``w(x)`` row profile.
+
+    Signs below ``0.05 * max|w|`` are dropped as noise; the count is one
+    plus the sign changes of the surviving sequence.
+    """
+    signs = np.sign(profile)
+    signs[np.abs(profile)
+          < _BUCKLING_HALF_WAVE_FRACTION * np.max(np.abs(profile))] = 0.0
+    signs = signs[signs != 0.0]
+    return 1 + int(np.sum(signs[1:] * signs[:-1] < 0.0))
+
+
+def _zigzag_end_loads(layout, laminate, compression):
+    """Consistent end-line loads of the declared uniform compression.
+
+    The pre-buckling idealization of schema 1.17 is the y-symmetric uniform
+    membrane state: the per-ply traction ``sigma_0(k) = Qbar_11(k) eps_0``
+    with ``eps_0 = -compression / sum_k Qbar_11(k) h_k`` (the exact
+    pre-buckling membrane state of the palindromic cross-ply stacks, no
+    membrane-bending coupling).  The consistent nodal loads weight every ux
+    basis function of the end-line nodes by the through-thickness integral
+    ``int sigma_0(z) p_a(z) dz`` (4-point Gauss per layer, the
+    :func:`zigzag_element` z skeleton) times the y-extent share of the
+    node (half an element at the y edge rows, one element at interior
+    rows); the ``x = 0`` face carries the ``-e_x`` normal and the ``x = lx``
+    face ``+e_x`` -- the end-face normal sign pair.
+    """
+    basis = zigzag_basis(layout.ply_count, laminate.thickness)[0]
+    side = layout.side
+    per_node = layout.per_node
+    z_points, z_weights = np.polynomial.legendre.leggauss(_Z_GAUSS)
+    strain = -compression / sum(laminate.rotated(ply)[0, 0] * (upper - lower)
+                                for ply, lower, upper in laminate.levels())
+    amplitude = np.zeros(side)
+    for layer, (ply, lower, upper) in enumerate(laminate.levels()):
+        sigma = laminate.rotated(ply)[0, 0] * strain
+        span, centre = (upper - lower) / 2.0, (upper + lower) / 2.0
+        for zeta, weight_z in zip(z_points, z_weights):
+            z = centre + span * zeta
+            for index in range(side):
+                amplitude[index] += (sigma * _poly_eval(
+                    basis[index].get(layer, np.zeros(0)), z)
+                    * weight_z * span)
+    load = np.zeros(layout.dof_count)
+    height = layout.ly / layout.ny
+    width_nodes = layout.nx + 1
+    for row in range(layout.ny + 1):
+        share = height / 2.0 if row in (0, layout.ny) else height
+        for column, sign in ((0, -1.0), (layout.nx, +1.0)):
+            node = row * width_nodes + column
+            load[per_node * node:per_node * node + side] += sign * amplitude * share
+    return load
+
+
+def _zigzag_prebuckling_stresses(layout, laminate, displacement):
+    """Per-element per-ply ``sigma_x0`` of the pre-buckling field.
+
+    The recovery evaluates ``eps_x = du_x/dx`` at every element centre
+    (``xi = eta = 0``: the shape-function x-derivatives of the four corner
+    nodes) at the centre of each ply, and returns
+    ``sigma_0 = Qbar_11 eps_x`` per ply -- the pre-buckling field the
+    geometric stiffness is re-assembled from.  The uniform membrane state
+    is recovered exactly (the battery measures deviations below 1e-11);
+    the calibre matches the field-axis constitutive recovery of
+    :func:`_element_centre_recovery` at the element centre.
+    """
+    basis = zigzag_basis(layout.ply_count, laminate.thickness)[0]
+    per_node, side = layout.per_node, layout.side
+    d_x = _SIGNS_X / (2.0 * (layout.lx / layout.nx))
+    stresses = np.zeros((layout.element_count, layout.ply_count))
+    for index, nodes in enumerate(layout.elements()):
+        for layer, (ply, lower, upper) in enumerate(laminate.levels()):
+            z = 0.5 * (lower + upper)
+            values = np.array([_poly_eval(basis[a].get(layer, np.zeros(0)), z)
+                                for a in range(side)])
+            strain_x = 0.0
+            for node in range(4):
+                ux = float(values @ displacement[per_node * nodes[node]:
+                                                per_node * nodes[node] + side])
+                strain_x += d_x[node] * ux
+            stresses[index, layer] = laminate.rotated(ply)[0, 0] * strain_x
+    return stresses
+
+
+def solve_laminated_plate_zigzag_buckling(model, modes=None):
+    """Solve a schema 1.17 zig-zag laminated plate buckling declaration.
+
+    ``model`` is a validated declaration or a raw schema 1.17 document.
+    ``modes`` (an integer from 1 to 20, default the declaration's ``modes``
+    value) is how many half-wave modes ``m = 1..modes`` the classifier
+    collects.  The analysis is a dense generalized eigenproblem on the
+    constrained free DOFs; no iterative solver is used.
+    """
+    spec = validate_laminated_plate_zz_buckling_model(model)
+    result = _solve_zigzag_buckling(
+        spec.model, spec.supports, spec.loads,
+        spec.modes if modes is None else modes,
+        input_hash=canonical_laminated_plate_zz_buckling_input_hash(spec))
+    object.__setattr__(result, "model", spec)
+    return result
+
+
+def _normalized_buckling_hash(parameters, supports, loads):
+    """SHA-256 of normalized inputs under the schema 1.17 projection."""
+    payload = {
+        "problem_type": "laminated_plate_zz",
+        "units": {"length": "m", "force": "N", "stress": "Pa"},
+        "model": _plain(parameters),
+        "supports": _plain(supports),
+        "loads": _plain(loads),
+        "analysis": {"type": "buckling"},
+        "projection": "anf.laminated_plate_zz_buckling.v1",
+    }
+    return sha256(_json(payload).encode("utf-8")).hexdigest()
+
+
+def _solve_zigzag_buckling(parameters, supports, loads, modes,
+                           *, input_hash=None):
+    """Solve normalized zig-zag buckling inputs; the public entry validates first.
+
+    Element-level fixtures that the schema 1.17 envelope rejects (a strip
+    with one element row on the corner mounts of the battery) reach the
+    solver through this entry with hand-built normalized inputs, exactly
+    as the schema 1.15/1.16 fixtures do.
+    """
+    if type(modes) is not int or not 1 <= modes <= 20:
+        raise ModelValidationError("/modes", "invalid_value",
+                                   "expected an integer from 1 to 20")
+    nx, ny = parameters["nx"], parameters["ny"]
+    lx, ly = parameters["lx"], parameters["ly"]
+    width, height = lx / nx, ly / ny
+    laminate = _laminate_from(parameters["material"])
+    origin, e1, e2, e3 = _zigzag_orientation(parameters)
+    layout = ZigZagLayout(lx=lx, ly=ly, nx=nx, ny=ny,
+                         thickness=laminate.thickness,
+                         ply_count=len(laminate.plies),
+                         origin=origin, e1=e1, e2=e2, e3=e3)
+    element = zigzag_element(width, height, laminate)
+    per_node = layout.per_node
+    side = layout.side
+    w_local = 2 * side
+    size = layout.dof_count
+    stiffness_assembly = DenseAssembly(size)
+    elements = layout.elements()
+    for nodes in elements:
+        dofs = np.array([per_node * node + k
+                         for node in nodes for k in range(per_node)])
+        stiffness_assembly.add(dofs, element)
+    stiffness = stiffness_assembly.finish()
+
+    names = layout.dof_names()
+    fixed_pairs = ({} if supports.get("bending") is None else
+                   _zigzag_fixed(layout, supports["bending"],
+                                 supports["inplane_mount"]))
+    values = {per_node * node + names.index(name): 0.0
+              for node, name in fixed_pairs}
+    for key, row in supports["prescribed"].items():
+        node = int(key)
+        for name, value in row.items():
+            if value != 0.0:
+                raise ModelValidationError(
+                    f"/supports/prescribed/{key}/{name}", "unsupported_constraint",
+                    "buckling supports must be zero displacements")
+            values[per_node * node + names.index(name)] = 0.0
+    fixed = np.array(sorted(values), dtype=int)
+    free = np.setdiff1d(np.arange(size), fixed)
+
+    try:
+        from scipy.linalg import eigh
+    except (ImportError, ModuleNotFoundError) as error:
+        raise ZigZagBucklingSolveError(
+            "backend_unavailable",
+            "zig-zag buckling requires the ai-native-fem[sparse] extra (SciPy)",
+        ) from error
+    if not free.size:
+        raise ZigZagBucklingSolveError("buckling_no_free_dofs",
+                                      "the model has no free degrees of freedom")
+
+    # --- the pre-buckling path: force-controlled, uy == 0 caliber -----------
+    # The schema 1.17 pre-buckling idealization is the y-symmetric uniform
+    # membrane state: the consistent end-line loads of the declared
+    # compression with every uy DOF constrained (the reference's v = 0
+    # plane-strain strip; free y edges would relax sigma_0 by ~2e-3).
+    # The buckling eigenproblem below keeps the declared supports with uy
+    # free -- the u_y,x geometric term is a general-plate physics path.
+    uy_dofs = np.sort(np.concatenate(
+        [per_node * node + np.arange(side, 2 * side)
+         for node in range(layout.node_count)]))
+    preload_free = np.setdiff1d(np.arange(size), np.union1d(fixed, uy_dofs))
+    end_load = _zigzag_end_loads(layout, laminate, loads["compression_nx"])
+    matrix_pre = stiffness[np.ix_(preload_free, preload_free)]
+    try:
+        solution = _stability_checked_solve(matrix_pre, end_load[preload_free])
+    except StructureSolveError as error:
+        raise ZigZagBucklingSolveError(
+            "unstable_preload_model",
+            f"the pre-buckling solve failed: {error.code}") from error
+    displacement = np.zeros(size)
+    displacement[preload_free] = solution
+    imbalance = stiffness @ displacement - end_load
+    if (not np.isfinite(displacement).all()
+            or not np.isfinite(imbalance).all()):
+        raise ZigZagBucklingSolveError(
+            "unstable_preload_model",
+            "non-finite pre-buckling displacement or force balance")
+    preload_residual = relative_residual(imbalance[preload_free],
+                                         end_load[preload_free])
+    if (not math.isfinite(preload_residual)
+            or preload_residual > MAX_RELATIVE_RESIDUAL):
+        raise ZigZagBucklingSolveError(
+            "unstable_preload_model",
+            "the pre-buckling free-DOF relative residual exceeds 1e-8")
+
+    # --- recover sigma_x0 per element and ply, re-assemble K_G --------------
+    prebuckling = _zigzag_prebuckling_stresses(layout, laminate, displacement)
+    geometric_assembly = DenseAssembly(size)
+    for index, nodes in enumerate(elements):
+        dofs = np.array([per_node * node + k
+                         for node in nodes for k in range(per_node)])
+        geometric_assembly.add(dofs, zigzag_element_geometric(
+            width, height, laminate, prebuckling[index]))
+    geometric = geometric_assembly.finish()
+    if not np.isfinite(geometric).all():
+        raise ZigZagBucklingSolveError(
+            "non_finite_geometric", "the geometric stiffness is not finite")
+    scale = max(float(np.max(np.abs(geometric))), 1.0)
+    if not np.allclose(geometric, geometric.T, rtol=1e-12, atol=1e-12 * scale):
+        raise ZigZagBucklingSolveError(
+            "asymmetric_geometric", "the geometric stiffness is symmetric")
+    geometric = (geometric + geometric.T) / 2.0
+
+    # --- the buckling eigenproblem on the declared supports -----------------
+    # K_G is negative semidefinite under compression and cannot serve as the
+    # B matrix; the buckling system is K phi = lambda G phi with G = -K_G
+    # and lambda = 1/mu of eigh(G, K), so the smallest buckling load is the
+    # largest mu (K positive definite on the supported free set).
+    stiffness_free = stiffness[np.ix_(free, free)]
+    geometric_free = -geometric[np.ix_(free, free)]
+    try:
+        eigenvalues, vectors = eigh(geometric_free, stiffness_free)
+    except np.linalg.LinAlgError as error:
+        raise ZigZagBucklingSolveError(
+            "buckling_mechanism",
+            "the free stiffness is singular or not positive definite "
+            "(a supported model with a zero-energy mode)") from error
+    if not np.isfinite(eigenvalues).all() or not np.isfinite(vectors).all():
+        raise ZigZagBucklingSolveError("buckling_not_converged",
+                                      "the eigenpairs are not finite")
+    order = np.argsort(eigenvalues)[::-1]
+    eigenvalues = np.real(eigenvalues[order])
+    vectors = np.real(vectors[:, order])
+    if not eigenvalues.size or float(eigenvalues[0]) <= _BUCKLING_MU_FLOOR:
+        raise ZigZagBucklingSolveError(
+            "buckling_no_positive_factor",
+            "no mode of the spectrum carries geometric work")
+
+    # --- the classifier: ghost filter, y symmetry, half-wave count ----------
+    # Ghosts are the leading prefix below the thickness-normalized w share
+    # 0.2 (the buckling form of the 032 prefix semantics); the y symmetry
+    # compares the bottom and top node rows of w(x); the half-wave count of
+    # the bottom row assigns m.  The first mode classified for one m is its
+    # smallest load (the spectrum is scanned by descending mu = ascending
+    # load).  Modes below the mu floor carry no geometric work and stop
+    # the scan.  The classifier is the strip calibre: it reads the j = 0
+    # and j = ny rows, and a row without free w (every schema bending rule
+    # pins the boundary w ring) or a uniform row has neither a correlation
+    # nor a half-wave structure -- such a mode is skipped and counted, never
+    # labelled from a zero profile (whose half-wave count is one by default).
+    # The share is evaluated on thickness-normalized coefficients: ux_k and
+    # uy_k multiply z^k, so their Euclidean weight follows the length unit
+    # (in SI units at a real plate thickness every mode would read as a
+    # ghost), while w and the interface hats are lengths; z measured in the
+    # total thickness is the battery's unit system (h = 1, weights one).
+    def _share_weight(dof):
+        local = dof % per_node
+        if local < 4 or side <= local < side + 4:
+            return laminate.thickness ** (local % side)
+        return 1.0
+
+    weights = np.array([_share_weight(dof) for dof in free])
+    w_mask = np.array([dof % per_node == w_local for dof in free], dtype=bool)
+    bottom = np.array([per_node * node + w_local
+                       for node in range(nx + 1)], dtype=int)
+    top = np.array([per_node * (ny * (nx + 1) + node) + w_local
+                    for node in range(nx + 1)], dtype=int)
+    spurious = 0
+    unclassifiable = 0
+    classified = {}
+    for index in range(eigenvalues.size):
+        mu = float(eigenvalues[index])
+        if mu <= _BUCKLING_MU_FLOOR:
+            break
+        column = vectors[:, index]
+        scaled = weights * column
+        share = (float(scaled[w_mask] @ scaled[w_mask])
+                 / float(scaled @ scaled))
+        if share < _BUCKLING_GHOST_SHARE:
+            if not classified:
+                spurious += 1
+            continue
+        vector = np.zeros(size)
+        vector[free] = column
+        bottom_profile = vector[bottom]
+        top_profile = vector[top]
+        if (float(np.ptp(bottom_profile)) == 0.0
+                or float(np.ptp(top_profile)) == 0.0):
+            unclassifiable += 1
+            continue
+        correlation = np.corrcoef(bottom_profile, top_profile)[0, 1]
+        if correlation < _BUCKLING_SYMMETRY_CORRELATION:
+            continue
+        half_waves = _zigzag_half_waves(bottom_profile)
+        if half_waves not in classified:
+            classified[half_waves] = (mu, column)
+        if len(classified) >= modes and all(
+                m in classified for m in range(1, modes + 1)):
+            break
+    truncated = not all(m in classified for m in range(1, modes + 1))
+    diagnostics = ["buckling_truncated"] if truncated else []
+    if unclassifiable:
+        diagnostics.append("buckling_unclassifiable_modes")
+    ordered = sorted(classified)
+    critical = np.array([loads["compression_nx"] / classified[m][0]
+                         for m in ordered])
+    residuals = []
+    for m in ordered:
+        mu, column = classified[m]
+        stiffness_mode = stiffness_free @ column
+        geometric_mode = geometric_free @ column
+        denominator = (float(np.linalg.norm(stiffness_mode))
+                       + float(np.linalg.norm(geometric_mode)) / mu)
+        residual = (float(np.linalg.norm(
+            stiffness_mode - geometric_mode / mu)) / denominator
+            if denominator else 0.0)
+        residuals.append(residual)
+        if not math.isfinite(residual) or residual > _BUCKLING_RESIDUAL_LIMIT:
+            raise ZigZagBucklingSolveError(
+                "buckling_not_converged",
+                "one or more eigenpairs exceed the relative residual gate")
+    residuals = np.asarray(residuals)
+    mode_shapes = np.zeros((size, len(ordered)))
+    for position, m in enumerate(ordered):
+        mu, column = classified[m]
+        largest = int(np.argmax(np.abs(column)))
+        if column[largest] < 0.0:
+            column = -column
+        mode_shapes[free, position] = column
+    for array in (critical, mode_shapes, residuals):
+        array.setflags(write=False)
+
+    return PlateZigZagBucklingResult(
+        mesh=layout,
+        laminate=laminate,
+        ply_angles_deg=tuple(ply.angle_deg for ply in laminate.plies),
+        half_waves=tuple(ordered),
+        critical_loads=critical,
+        modes=mode_shapes,
+        dof_labels=layout.dof_labels(),
+        residuals=residuals,
+        spurious_mode_count=spurious,
+        truncated=truncated,
+        preload_residual=preload_residual,
+        prebuckling_ply_stresses=prebuckling,
+        diagnostics=tuple(diagnostics),
+        versions=_versions(),
+        input_hash=input_hash or _normalized_buckling_hash(
+            parameters, supports, loads),
+    )
+
+
+# --- versioned buckling result artifacts (schema 1.17, kind buckling_result)
+#
+# The serialization follows the schema 1.16 zig-zag modal artifact contract
+# (the family-module placement of D45 round 3): a directory of manifest.json
+# (published last) and arrays.npz, the manifest carrying the revalidatable
+# declaration envelope -- loads included, the declared compression_nx is the
+# load the critical loads scale -- with the reader pinning schema_version
+# "1.17".  The pattern-mounted declaration face returns mode_count 0 (the
+# strip-calibre classifier reads rows that the bending rule pins), so the
+# empty mode arrays are the common artifact and round-trip as zero-size
+# float64 members.
+
+_ZIGZAG_BUCKLING_JSON_LIMIT = 1024 * 1024
+_ZIGZAG_BUCKLING_ARRAY_LIMIT = 1024 * 1024
+_ZIGZAG_BUCKLING_MANIFEST = "manifest.json"
+_ZIGZAG_BUCKLING_ARRAYS = "arrays.npz"
+_ZIGZAG_BUCKLING_FIELDS = ("critical_loads", "modes", "residuals",
+                           "prebuckling_ply_stresses")
+_ZIGZAG_BUCKLING_DIAGNOSTICS = ("buckling_truncated",
+                                "buckling_unclassifiable_modes")
+
+
+class ZigZagBucklingArtifactError(ValueError):
+    """Invalid or incomplete zig-zag buckling artifact."""
+
+
+def _zigzag_buckling_envelope(spec):
+    """The revalidatable envelope projection of a validated declaration.
+
+    Normalization adds the ply-summed ``thickness`` the envelope rejects, so
+    the manifest stores the projection that revalidates through
+    :func:`validate_laminated_plate_zz_buckling_model` and re-normalizes to
+    the identical declaration -- the input hash is stable across the round
+    trip.
+    """
+    model = _plain({key: value for key, value in spec.model.items()
+                    if key != "thickness"})
+    return {
+        "schema_version": "1.17",
+        "problem_type": "laminated_plate_zz",
+        "units": spec.to_dict()["units"],
+        "model": model,
+        "supports": _plain(spec.supports),
+        "loads": {"compression_nx": spec.loads["compression_nx"]},
+        "analysis": {"type": "buckling", "modes": spec.modes},
+    }
+
+
+def _zigzag_buckling_payload(result):
+    """(manifest, arrays bytes) of one solved declaration."""
+    if result.model is None:
+        raise ZigZagBucklingArtifactError(
+            "the result does not carry a validated declaration "
+            "(internal-entry fixtures cannot be published)")
+    arrays = {
+        "critical_loads": np.asarray(result.critical_loads, dtype=float),
+        "modes": np.asarray(result.modes, dtype=float),
+        "residuals": np.asarray(result.residuals, dtype=float),
+        "prebuckling_ply_stresses": np.asarray(
+            result.prebuckling_ply_stresses, dtype=float),
+    }
+    stream = BytesIO()
+    np.savez_compressed(stream, **arrays)
+    data = stream.getvalue()
+    manifest = {
+        "schema_version": "1.17",
+        "kind": "buckling_result",
+        "model": _zigzag_buckling_envelope(result.model),
+        "input_hash": result.input_hash,
+        "mode_count": result.mode_count,
+        "half_waves": list(result.half_waves),
+        "spurious_mode_count": result.spurious_mode_count,
+        "truncated": result.truncated,
+        "preload_residual": float(result.preload_residual),
+        "diagnostics": list(result.diagnostics),
+        "versions": dict(result.versions),
+        "dof_labels": list(result.dof_labels),
+        "arrays": {
+            name: {"shape": list(array.shape), "dtype": str(array.dtype)}
+            for name, array in arrays.items()
+        },
+        "arrays_sha256": sha256(data).hexdigest(),
+    }
+    return manifest, data
+
+
+def save_zigzag_buckling_result(result, root, name):
+    """Create ``root/name`` and publish the zig-zag buckling manifest last."""
+    if not isinstance(result, PlateZigZagBucklingResult):
+        raise TypeError("expected a PlateZigZagBucklingResult")
+    if (not isinstance(name, str) or not name or name in (".", "..")
+            or "/" in name or "\\" in name):
+        raise ZigZagBucklingArtifactError("invalid artifact name")
+    try:
+        # the payload first: a result that cannot be published leaves no
+        # directory behind
+        manifest, data = _zigzag_buckling_payload(result)
+        root = Path(root).resolve(strict=True)
+        if not root.is_dir():
+            raise ZigZagBucklingArtifactError("artifact root must be a directory")
+        directory = root / name
+        directory.mkdir(mode=0o700)
+        (directory / _ZIGZAG_BUCKLING_ARRAYS).write_bytes(data)
+        text = (json.dumps(manifest, allow_nan=False, indent=2)
+                + "\n").encode("utf-8")
+        if len(text) > _ZIGZAG_BUCKLING_JSON_LIMIT:
+            raise ZigZagBucklingArtifactError(
+                "zig-zag buckling manifest exceeds 1 MiB")
+        (directory / _ZIGZAG_BUCKLING_MANIFEST).write_bytes(text)
+        return directory
+    except ZigZagBucklingArtifactError:
+        raise
+    except (OSError, ValueError) as error:
+        raise ZigZagBucklingArtifactError(
+            f"could not save zig-zag buckling result: {error}") from error
+
+
+def _zigzag_buckling_manifest(directory):
+    data = _read_regular(directory / _ZIGZAG_BUCKLING_MANIFEST,
+                         _ZIGZAG_BUCKLING_JSON_LIMIT)
+    try:
+        manifest = json.loads(
+            data.decode("utf-8"),
+            parse_constant=lambda value: (_ for _ in ()).throw(
+                ValueError(f"non-finite constant {value}")))
+    except (UnicodeError, ValueError) as error:
+        raise ZigZagBucklingArtifactError(
+            "invalid zig-zag buckling manifest") from error
+    if (not isinstance(manifest, dict)
+            or manifest.get("schema_version") != "1.17"):
+        raise ZigZagBucklingArtifactError(
+            "unsupported zig-zag buckling result schema")
+    required = ("schema_version", "kind", "model", "input_hash", "mode_count",
+                "half_waves", "spurious_mode_count", "truncated",
+                "preload_residual", "diagnostics", "versions", "dof_labels",
+                "arrays", "arrays_sha256")
+    if (set(manifest) != set(required)
+            or manifest.get("kind") != "buckling_result"):
+        raise ZigZagBucklingArtifactError(
+            "incomplete zig-zag buckling manifest")
+    return manifest
+
+
+def _zigzag_buckling_arrays(directory, manifest, labels, elements, plies):
+    """The four arrays, checked against the model-derived shapes and digest."""
+    count = manifest["mode_count"]
+    if type(count) is not int or not 0 <= count <= min(len(labels), 20):
+        raise ZigZagBucklingArtifactError("invalid mode count")
+    layout = {"critical_loads": ((count,), "mode", ""),
+              "modes": ((len(labels), count), "dof", "mode"),
+              "residuals": ((count,), "mode", ""),
+              "prebuckling_ply_stresses": ((elements, plies), "element", "ply")}
+    expected = {name: {"shape": list(shape), "dtype": "float64"}
+                for name, (shape, _, _) in layout.items()}
+    if manifest["arrays"] != expected:
+        raise ZigZagBucklingArtifactError(
+            "zig-zag buckling metadata does not match model-derived "
+            "array shapes")
+    data = _read_regular(directory / _ZIGZAG_BUCKLING_ARRAYS,
+                         _ZIGZAG_BUCKLING_ARRAY_LIMIT)
+    if sha256(data).hexdigest() != manifest["arrays_sha256"]:
+        raise ZigZagBucklingArtifactError(
+            "array digest does not match the manifest")
+    budget = ((len(labels) + 2) * count * 8 + elements * plies * 8
+              + len(layout) * (10 + _HEADER_LIMIT))
+    arrays, _ = _read_arrays(data, layout, budget,
+                             allow_fortran=True, allow_big_endian=True)
+    if not all(np.isfinite(array).all() for array in arrays.values()):
+        raise ZigZagBucklingArtifactError(
+            "zig-zag buckling arrays must be finite")
+    if np.any(arrays["residuals"] < 0):
+        raise ZigZagBucklingArtifactError(
+            "eigenpair residuals must be nonnegative")
+    if np.any(arrays["critical_loads"] <= 0):
+        raise ZigZagBucklingArtifactError(
+            "critical loads must be positive (compression)")
+    if np.any(arrays["prebuckling_ply_stresses"] >= 0):
+        raise ZigZagBucklingArtifactError(
+            "pre-buckling stresses must be compressive (sigma_x0 < 0)")
+    for name in ("critical_loads", "modes", "residuals"):
+        # the solver hands out these three frozen; a restored result does too
+        arrays[name].setflags(write=False)
+    return {name: array.astype(float, copy=False)
+            for name, array in arrays.items()}
+
+
+def load_zigzag_buckling_result(directory):
+    """Load and validate a complete zig-zag buckling artifact."""
+    directory = Path(directory)
+    try:
+        _require_directory(directory)
+        if any(entry.name not in {_ZIGZAG_BUCKLING_MANIFEST,
+                                  _ZIGZAG_BUCKLING_ARRAYS}
+               for entry in directory.iterdir()):
+            raise ZigZagBucklingArtifactError(
+                "unexpected zig-zag buckling artifact entries")
+        manifest = _zigzag_buckling_manifest(directory)
+        spec = validate_laminated_plate_zz_buckling_model(manifest["model"])
+        if manifest["input_hash"] != canonical_laminated_plate_zz_buckling_input_hash(spec):
+            raise ZigZagBucklingArtifactError(
+                "input hash does not match the model")
+        parameters = spec.model
+        origin, e1, e2, e3 = _zigzag_orientation(parameters)
+        laminate = _laminate_from(parameters["material"])
+        layout = ZigZagLayout(lx=parameters["lx"], ly=parameters["ly"],
+                              nx=parameters["nx"], ny=parameters["ny"],
+                              thickness=laminate.thickness,
+                              ply_count=len(laminate.plies),
+                              origin=origin, e1=e1, e2=e2, e3=e3)
+        labels = layout.dof_labels()
+        if manifest["dof_labels"] != list(labels):
+            raise ZigZagBucklingArtifactError(
+                "DOF label order does not match the declared mesh")
+        arrays = _zigzag_buckling_arrays(directory, manifest, labels,
+                                         layout.element_count,
+                                         layout.ply_count)
+        versions = manifest["versions"]
+        if (not isinstance(versions, dict) or not versions
+                or not all(isinstance(key, str) and isinstance(value, str)
+                           for key, value in versions.items())):
+            raise ZigZagBucklingArtifactError("invalid version record")
+        diagnostics = manifest["diagnostics"]
+        if (not isinstance(diagnostics, list) or not all(
+                isinstance(item, str) for item in diagnostics)
+                or not set(diagnostics) <= set(_ZIGZAG_BUCKLING_DIAGNOSTICS)):
+            raise ZigZagBucklingArtifactError("invalid diagnostics")
+        if not isinstance(manifest["truncated"], bool):
+            raise ZigZagBucklingArtifactError("invalid truncation flag")
+        spurious = manifest["spurious_mode_count"]
+        if type(spurious) is not int or not 0 <= spurious <= layout.dof_count:
+            raise ZigZagBucklingArtifactError("invalid spurious-mode count")
+        half_waves = manifest["half_waves"]
+        if (not isinstance(half_waves, list)
+                or len(half_waves) != manifest["mode_count"]
+                or not all(type(item) is int and item >= 1
+                           for item in half_waves)):
+            raise ZigZagBucklingArtifactError("invalid half-wave numbers")
+        preload = manifest["preload_residual"]
+        if (type(preload) not in (int, float) or not math.isfinite(preload)
+                or preload < 0.0):
+            raise ZigZagBucklingArtifactError("invalid preload residual")
+        return PlateZigZagBucklingResult(
+            mesh=layout,
+            laminate=laminate,
+            ply_angles_deg=tuple(ply.angle_deg for ply in laminate.plies),
+            half_waves=tuple(half_waves),
+            critical_loads=arrays["critical_loads"],
+            modes=arrays["modes"],
+            dof_labels=labels,
+            residuals=arrays["residuals"],
+            spurious_mode_count=spurious,
+            truncated=manifest["truncated"],
+            preload_residual=float(preload),
+            prebuckling_ply_stresses=arrays["prebuckling_ply_stresses"],
+            diagnostics=tuple(diagnostics),
+            versions=dict(versions),
+            input_hash=manifest["input_hash"],
+            model=spec,
+        )
+    except ZigZagBucklingArtifactError:
+        raise
+    except (OSError, ValueError, SyntaxError, TypeError, KeyError,
+            RuntimeError, EOFError, BadZipFile, struct.error,
+            zlib.error) as error:
+        raise ZigZagBucklingArtifactError(
+            f"invalid zig-zag buckling result artifact: {error}") from error

@@ -211,6 +211,38 @@ serializes as a versioned `modal-results-v1.16` artifact directory —
 input hash, the DOF label order, the array shapes and the array digest;
 no CLI or MCP surface ships with this schema.
 
+Schema 1.17 adds the linear-buckling `laminated_plate_zz` declarations;
+use `anf.model.validate_laminated_plate_zz_buckling_model` and
+`anf.zigzag.solve_laminated_plate_zigzag_buckling`. The model block is
+the 1.15 envelope unchanged (buckling carries no mass, so no `density`);
+the loads block carries exactly one entry, the in-plane compressive line
+load `compression_nx` in N/m (compression positive); the analysis block
+is `{"type": "buckling", "modes": n}` with `n` from 1 to 20 (default 3)
+and every prescribed support value must be zero. The supports must leave
+the uniform pre-buckling shortening realizable: `ux0` may be fixed on the
+x = 0 column only, so `bending` is `hard_simply_supported` (`clamped` and
+`inplane_mount: edge_fixed` are `unsupported_constraint`, as is a
+prescribed `ux0` off that column). The solve returns the in-memory
+`PlateZigZagBucklingResult` — the critical compressive line load per
+classified half-wave mode with its `half_waves`, the full-layout modes,
+per-mode eigenpair residuals, `spurious_mode_count` (the leading ghost
+prefix of the ascending spectrum), the recovered pre-buckling stresses
+and `preload_residual`. The classifier is the strip calibre and both
+schema bending rules pin the rows it reads: a declaration returns the
+honest empty-truncated result (`mode_count` 0, `truncated` true, the
+`buckling_unclassifiable_modes` diagnostic when bending-dominated modes
+were present), and the classified capability is the battery's. The share
+is thickness-normalized, so it does not depend on the unit system. The
+result
+serializes as a versioned `buckling-results-v1.17` artifact directory —
+`anf.zigzag.save_zigzag_buckling_result` publishes the manifest last and
+`anf.zigzag.load_zigzag_buckling_result` revalidates the declaration, the
+input hash, the DOF label order, the array shapes, the array digest and
+the value ranges (finite arrays, positive critical loads, nonnegative
+residuals, compressive pre-buckling stresses, the diagnostics vocabulary);
+no CLI or MCP surface
+ships with this schema.
+
 The reader checks model-derived array names, shapes, units and positions,
 then compares member lengths and NPY headers before loading numeric data.
 Arrays use C-order little-endian float64 in NPY 1.0 members of a single-volume
