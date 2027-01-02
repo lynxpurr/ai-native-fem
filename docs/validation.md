@@ -682,3 +682,76 @@ matrix, the mass element is symmetric positive definite with the w-only
 field integrating to the element mass exactly, and the schema failure
 codes follow the family convention (density required, loads rejected,
 zero-only prescriptions, the 2400-DOF cap, mode count bounds).
+
+## Zig-zag buckling analysis
+
+The `laminated_plate_zz` buckling battery (schema 1.17,
+`tests/test_zigzag.py`) compares the geometric-stiffness element with a
+clean-room initial-stress (x, z) strip reference: the per-layer system of
+the zig-zag equilibrium under a pre-buckling strain is integrated by the
+matrix exponential with the constants of the full 3D compliance inverse,
+both faces are traction-free and the interfaces carry the zig-zag
+continuity conditions; the critical strain of a half-wave family is the
+shallowest compressive root of the determinant over all sign-change
+brackets (a scan from one end alone takes the second root of the
+thickness-shear family at a/h = 4 and misreports m = 3 there). The
+reference's own physical gates run inside the test: the face and
+interface conditions to rounding, a central-difference initial-stress
+equilibrium check strictly inside each layer, and the Rayleigh identity
+of the initial-stress problem.
+
+The battery layups are the two palindromic stacks — [0/90/0] at nx = 91
+(2392 DOFs) and [0/90/90/0] at nx = 79 (2400 DOFs), each the largest mesh
+under the family's 2400-DOF cap — over a/h in {4, 10, 20, 50, 100}, on
+the static battery's strip mounts with the declared compression applied
+as consistent end-line loads under the y-symmetric idealization (uy = 0
+on the pre-buckling path, uy free in the eigenproblem). Asymmetric stacks
+are out of scope (the 1.16 support-isolation limit), as are shear loading
+and post-buckling.
+
+The frozen thresholds (owner, 2026-12-29, design record D47-5): the m = 1
+closed loop `N_cr(FEM) / N_cr(reference) - 1` at 1.5% for a/h = 4, 0.5%
+for a/h in {10, 20}, 1.5% at 50 and 5.0% at 100 (measured worst +2.42% at
+100); the m = 2 and m = 3 closures at 2.5% for a/h in {10, 20}, 1.5% at
+50 and 5.5% at 100, recorded without a gate at a/h = 4 where the
+thickness-shear family interleaves (measured worst 5.08%); the reference's
+own gates (face/interface residual 1e-9, measured max 2.9e-12; the
+segmented equilibrium check 1e-7 at a/h = 4 and 1e-4 beyond, measured max
+8.7e-9 at 4; the Rayleigh identity 1e-5, measured max 5.4e-12) with the
+thin-limit records 0.980/0.995/0.9987 of the Kirchhoff load at a/h =
+50/100/200 and 0.99965 for a single isotropic layer; and the preload-path
+equivalence — the recovered per-element per-ply `sigma_x0` within 1e-9 of
+the analytic uniform membrane field (measured max 1.1e-10), the preload
+free-DOF residual within the chassis 1e-8 (measured max 1.5e-13) and the
+classified eigenpair residual within 2e-7 (measured max 8.5e-11). The
+classifier semantics are recomputed from the returned mode shapes (the
+thickness-normalized `w` share at least 0.2, the bottom/top-row
+correlation above 0.8, the bottom-row half-wave count under the 0.05
+threshold reproducing `m`). One plate — 0.4 x 0.3 m, 3 x 2 mm plies,
+E1 25 GPa, 8 x 6 elements — is solved in SI units and in the battery's
+normalized units and must classify identically: on free rows `m = 1, 2, 3`
+with the critical loads equal to 1e-6 (57 543 / 228 519 / 507 590 N/m),
+and on the declaration face `spurious_mode_count` 671 with both
+diagnostics. Before the share was normalized, the SI leg read every mode
+as a ghost (share 0.000; `spurious_mode_count` 706 and no
+`buckling_unclassifiable_modes` diagnostic), the normalized leg could not
+see it because the battery runs at `h = 1`.
+
+The frozen vector table (the critical loads on both legs and the integer
+ghost-prefix counts) is asserted at a relative 1e-6 — only loads and
+counts are frozen, every derived metric stays under its gate — and one
+machine's bitwise reproducibility is asserted by a deterministic double
+run. The remaining anchors: an independently scattered (K, -K_G) pair
+with the analytic uniform `sigma_0` reproduces the solver's loads per
+half-wave and the ghost prefix at a relative 1e-10; the geometric element
+is symmetric and negative semidefinite under compression; the schema
+failure codes follow the family convention (the loads block, zero-only
+prescriptions, the mesh cap, the mode-count bounds) together with the
+declaration-face rules pinned after the first cut — the supports must
+leave the uniform pre-buckling shortening realizable (`ux0` fixed on the
+x = 0 column only; `clamped`, `edge_fixed` and a prescribed `ux0` off
+that column are `unsupported_constraint`), and a pattern-mounted plate
+that does carry bending-dominated modes returns the empty-truncated result
+with the `buckling_unclassifiable_modes` diagnostic and no RuntimeWarning
+instead of an `m = 1` label read off a pinned row. The strip battery's
+frozen vectors are unchanged by those rules.

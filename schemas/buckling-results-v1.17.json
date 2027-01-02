@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/lynxpurr/ai-native-fem/develop/schemas/buckling-results-v1.17.json",
+  "title": "ANF zig-zag buckling result manifest 1.17",
+  "description": "Manifest for a schema 1.17 zig-zag buckling result directory. The numeric arrays are stored in arrays.npz; runtime validation also checks finite values, shapes, the input hash and the array digest. The DOF labels are the full-layout ZigZagLayout strings (\"node3/uy1\", one string per row of the modes array, constrained rows included). mode_count is the number of classified half-wave modes and half_waves their m in ascending order, one per mode; critical_loads holds the critical compressive line load N_cr in N/m of each. spurious_mode_count is the leading membrane-ghost prefix of the ascending buckling spectrum (w-amplitude share below 0.2) counted before the first classified mode. diagnostics carries buckling_truncated when not every m = 1..modes was classified, then buckling_unclassifiable_modes when bending-dominated modes were skipped because the classifier rows carry no free w (the pattern-mounted declaration face, which returns mode_count 0). prebuckling_ply_stresses is the per-element per-ply sigma_x0 in Pa (compression negative) recovered from the pre-buckling solve: one row per element in mesh order, one column per ply, bottom ply first. preload_residual is the relative residual of the pre-buckling free-DOF system.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "kind",
+    "model",
+    "input_hash",
+    "mode_count",
+    "half_waves",
+    "spurious_mode_count",
+    "truncated",
+    "preload_residual",
+    "diagnostics",
+    "versions",
+    "dof_labels",
+    "arrays",
+    "arrays_sha256"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.17"
+    },
+    "kind": {
+      "const": "buckling_result"
+    },
+    "model": {
+      "type": "object",
+      "description": "The revalidatable envelope projection of the schema 1.17 declaration: schema_version, problem_type, units, model, supports, loads (the declared compression_nx) and analysis."
+    },
+    "input_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "mode_count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 20
+    },
+    "half_waves": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "description": "Half-wave number m of each classified mode, strictly ascending; one entry per mode."
+    },
+    "spurious_mode_count": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Leading membrane-ghost prefix of the ascending buckling spectrum (w-amplitude share below 0.2), counted before the first classified mode; ghosts are never returned."
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "preload_residual": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Relative residual of the pre-buckling free-DOF system."
+    },
+    "diagnostics": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "buckling_truncated",
+          "buckling_unclassifiable_modes"
+        ]
+      }
+    },
+    "versions": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "minProperties": 1
+    },
+    "dof_labels": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^node[0-9]+/(ux[0-3]|cx[1-7]|uy[0-3]|cy[1-7]|w)$"
+      },
+      "description": "Full-layout DOF labels, one string per modes row."
+    },
+    "arrays": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "critical_loads",
+        "modes",
+        "residuals",
+        "prebuckling_ply_stresses"
+      ],
+      "properties": {
+        "critical_loads": {
+          "$ref": "#/$defs/array"
+        },
+        "modes": {
+          "$ref": "#/$defs/array"
+        },
+        "residuals": {
+          "$ref": "#/$defs/array"
+        },
+        "prebuckling_ply_stresses": {
+          "$ref": "#/$defs/array"
+        }
+      }
+    },
+    "arrays_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "$defs": {
+    "array": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "shape",
+        "dtype"
+      ],
+      "properties": {
+        "shape": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "dtype": {
+          "const": "float64"
+        }
+      }
+    }
+  }
+}

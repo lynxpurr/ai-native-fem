@@ -74,6 +74,8 @@ __all__ = [
     "solve_laminated_plate_zigzag_buckling",
     "save_zigzag_modal_result",
     "load_zigzag_modal_result",
+    "save_zigzag_buckling_result",
+    "load_zigzag_buckling_result",
     "recover_zz_field",
     "transverse_shear_profile",
     "zigzag_element",
@@ -1462,8 +1464,10 @@ class PlateZigZagBucklingResult:
     ``prebuckling_ply_stresses`` is the per-element per-ply ``sigma_x0``
     recovered from the pre-buckling solve and ``preload_residual`` the
     relative residual of that solve.  ``model`` is the validated
-    declaration of the public entry (None on internal-entry fixtures);
-    ``verification_status`` stays ``solved_unverified``.
+    declaration of the public entry (None on internal-entry fixtures,
+    which carry hand-built normalized inputs);
+    :func:`save_zigzag_buckling_result` requires it.  ``verification_status``
+    stays ``solved_unverified``.
     """
 
     mesh: ZigZagLayout
@@ -1877,3 +1881,271 @@ def _solve_zigzag_buckling(parameters, supports, loads, modes,
         input_hash=input_hash or _normalized_buckling_hash(
             parameters, supports, loads),
     )
+
+
+# --- versioned buckling result artifacts (schema 1.17, kind buckling_result)
+#
+# The serialization follows the schema 1.16 zig-zag modal artifact contract
+# (the family-module placement of D45 round 3): a directory of manifest.json
+# (published last) and arrays.npz, the manifest carrying the revalidatable
+# declaration envelope -- loads included, the declared compression_nx is the
+# load the critical loads scale -- with the reader pinning schema_version
+# "1.17".  The pattern-mounted declaration face returns mode_count 0 (the
+# strip-calibre classifier reads rows that the bending rule pins), so the
+# empty mode arrays are the common artifact and round-trip as zero-size
+# float64 members.
+
+_ZIGZAG_BUCKLING_JSON_LIMIT = 1024 * 1024
+_ZIGZAG_BUCKLING_ARRAY_LIMIT = 1024 * 1024
+_ZIGZAG_BUCKLING_MANIFEST = "manifest.json"
+_ZIGZAG_BUCKLING_ARRAYS = "arrays.npz"
+_ZIGZAG_BUCKLING_FIELDS = ("critical_loads", "modes", "residuals",
+                           "prebuckling_ply_stresses")
+_ZIGZAG_BUCKLING_DIAGNOSTICS = ("buckling_truncated",
+                                "buckling_unclassifiable_modes")
+
+
+class ZigZagBucklingArtifactError(ValueError):
+    """Invalid or incomplete zig-zag buckling artifact."""
+
+
+def _zigzag_buckling_envelope(spec):
+    """The revalidatable envelope projection of a validated declaration.
+
+    Normalization adds the ply-summed ``thickness`` the envelope rejects, so
+    the manifest stores the projection that revalidates through
+    :func:`validate_laminated_plate_zz_buckling_model` and re-normalizes to
+    the identical declaration -- the input hash is stable across the round
+    trip.
+    """
+    model = _plain({key: value for key, value in spec.model.items()
+                    if key != "thickness"})
+    return {
+        "schema_version": "1.17",
+        "problem_type": "laminated_plate_zz",
+        "units": spec.to_dict()["units"],
+        "model": model,
+        "supports": _plain(spec.supports),
+        "loads": {"compression_nx": spec.loads["compression_nx"]},
+        "analysis": {"type": "buckling", "modes": spec.modes},
+    }
+
+
+def _zigzag_buckling_payload(result):
+    """(manifest, arrays bytes) of one solved declaration."""
+    if result.model is None:
+        raise ZigZagBucklingArtifactError(
+            "the result does not carry a validated declaration "
+            "(internal-entry fixtures cannot be published)")
+    arrays = {
+        "critical_loads": np.asarray(result.critical_loads, dtype=float),
+        "modes": np.asarray(result.modes, dtype=float),
+        "residuals": np.asarray(result.residuals, dtype=float),
+        "prebuckling_ply_stresses": np.asarray(
+            result.prebuckling_ply_stresses, dtype=float),
+    }
+    stream = BytesIO()
+    np.savez_compressed(stream, **arrays)
+    data = stream.getvalue()
+    manifest = {
+        "schema_version": "1.17",
+        "kind": "buckling_result",
+        "model": _zigzag_buckling_envelope(result.model),
+        "input_hash": result.input_hash,
+        "mode_count": result.mode_count,
+        "half_waves": list(result.half_waves),
+        "spurious_mode_count": result.spurious_mode_count,
+        "truncated": result.truncated,
+        "preload_residual": float(result.preload_residual),
+        "diagnostics": list(result.diagnostics),
+        "versions": dict(result.versions),
+        "dof_labels": list(result.dof_labels),
+        "arrays": {
+            name: {"shape": list(array.shape), "dtype": str(array.dtype)}
+            for name, array in arrays.items()
+        },
+        "arrays_sha256": sha256(data).hexdigest(),
+    }
+    return manifest, data
+
+
+def save_zigzag_buckling_result(result, root, name):
+    """Create ``root/name`` and publish the zig-zag buckling manifest last."""
+    if not isinstance(result, PlateZigZagBucklingResult):
+        raise TypeError("expected a PlateZigZagBucklingResult")
+    if (not isinstance(name, str) or not name or name in (".", "..")
+            or "/" in name or "\\" in name):
+        raise ZigZagBucklingArtifactError("invalid artifact name")
+    try:
+        # the payload first: a result that cannot be published leaves no
+        # directory behind
+        manifest, data = _zigzag_buckling_payload(result)
+        root = Path(root).resolve(strict=True)
+        if not root.is_dir():
+            raise ZigZagBucklingArtifactError("artifact root must be a directory")
+        directory = root / name
+        directory.mkdir(mode=0o700)
+        (directory / _ZIGZAG_BUCKLING_ARRAYS).write_bytes(data)
+        text = (json.dumps(manifest, allow_nan=False, indent=2)
+                + "\n").encode("utf-8")
+        if len(text) > _ZIGZAG_BUCKLING_JSON_LIMIT:
+            raise ZigZagBucklingArtifactError(
+                "zig-zag buckling manifest exceeds 1 MiB")
+        (directory / _ZIGZAG_BUCKLING_MANIFEST).write_bytes(text)
+        return directory
+    except ZigZagBucklingArtifactError:
+        raise
+    except (OSError, ValueError) as error:
+        raise ZigZagBucklingArtifactError(
+            f"could not save zig-zag buckling result: {error}") from error
+
+
+def _zigzag_buckling_manifest(directory):
+    data = _read_regular(directory / _ZIGZAG_BUCKLING_MANIFEST,
+                         _ZIGZAG_BUCKLING_JSON_LIMIT)
+    try:
+        manifest = json.loads(
+            data.decode("utf-8"),
+            parse_constant=lambda value: (_ for _ in ()).throw(
+                ValueError(f"non-finite constant {value}")))
+    except (UnicodeError, ValueError) as error:
+        raise ZigZagBucklingArtifactError(
+            "invalid zig-zag buckling manifest") from error
+    if (not isinstance(manifest, dict)
+            or manifest.get("schema_version") != "1.17"):
+        raise ZigZagBucklingArtifactError(
+            "unsupported zig-zag buckling result schema")
+    required = ("schema_version", "kind", "model", "input_hash", "mode_count",
+                "half_waves", "spurious_mode_count", "truncated",
+                "preload_residual", "diagnostics", "versions", "dof_labels",
+                "arrays", "arrays_sha256")
+    if (set(manifest) != set(required)
+            or manifest.get("kind") != "buckling_result"):
+        raise ZigZagBucklingArtifactError(
+            "incomplete zig-zag buckling manifest")
+    return manifest
+
+
+def _zigzag_buckling_arrays(directory, manifest, labels, elements, plies):
+    """The four arrays, checked against the model-derived shapes and digest."""
+    count = manifest["mode_count"]
+    if type(count) is not int or not 0 <= count <= min(len(labels), 20):
+        raise ZigZagBucklingArtifactError("invalid mode count")
+    layout = {"critical_loads": ((count,), "mode", ""),
+              "modes": ((len(labels), count), "dof", "mode"),
+              "residuals": ((count,), "mode", ""),
+              "prebuckling_ply_stresses": ((elements, plies), "element", "ply")}
+    expected = {name: {"shape": list(shape), "dtype": "float64"}
+                for name, (shape, _, _) in layout.items()}
+    if manifest["arrays"] != expected:
+        raise ZigZagBucklingArtifactError(
+            "zig-zag buckling metadata does not match model-derived "
+            "array shapes")
+    data = _read_regular(directory / _ZIGZAG_BUCKLING_ARRAYS,
+                         _ZIGZAG_BUCKLING_ARRAY_LIMIT)
+    if sha256(data).hexdigest() != manifest["arrays_sha256"]:
+        raise ZigZagBucklingArtifactError(
+            "array digest does not match the manifest")
+    budget = ((len(labels) + 2) * count * 8 + elements * plies * 8
+              + len(layout) * (10 + _HEADER_LIMIT))
+    arrays, _ = _read_arrays(data, layout, budget,
+                             allow_fortran=True, allow_big_endian=True)
+    if not all(np.isfinite(array).all() for array in arrays.values()):
+        raise ZigZagBucklingArtifactError(
+            "zig-zag buckling arrays must be finite")
+    if np.any(arrays["residuals"] < 0):
+        raise ZigZagBucklingArtifactError(
+            "eigenpair residuals must be nonnegative")
+    if np.any(arrays["critical_loads"] <= 0):
+        raise ZigZagBucklingArtifactError(
+            "critical loads must be positive (compression)")
+    if np.any(arrays["prebuckling_ply_stresses"] >= 0):
+        raise ZigZagBucklingArtifactError(
+            "pre-buckling stresses must be compressive (sigma_x0 < 0)")
+    for name in ("critical_loads", "modes", "residuals"):
+        # the solver hands out these three frozen; a restored result does too
+        arrays[name].setflags(write=False)
+    return {name: array.astype(float, copy=False)
+            for name, array in arrays.items()}
+
+
+def load_zigzag_buckling_result(directory):
+    """Load and validate a complete zig-zag buckling artifact."""
+    directory = Path(directory)
+    try:
+        _require_directory(directory)
+        if any(entry.name not in {_ZIGZAG_BUCKLING_MANIFEST,
+                                  _ZIGZAG_BUCKLING_ARRAYS}
+               for entry in directory.iterdir()):
+            raise ZigZagBucklingArtifactError(
+                "unexpected zig-zag buckling artifact entries")
+        manifest = _zigzag_buckling_manifest(directory)
+        spec = validate_laminated_plate_zz_buckling_model(manifest["model"])
+        if manifest["input_hash"] != canonical_laminated_plate_zz_buckling_input_hash(spec):
+            raise ZigZagBucklingArtifactError(
+                "input hash does not match the model")
+        parameters = spec.model
+        origin, e1, e2, e3 = _zigzag_orientation(parameters)
+        laminate = _laminate_from(parameters["material"])
+        layout = ZigZagLayout(lx=parameters["lx"], ly=parameters["ly"],
+                              nx=parameters["nx"], ny=parameters["ny"],
+                              thickness=laminate.thickness,
+                              ply_count=len(laminate.plies),
+                              origin=origin, e1=e1, e2=e2, e3=e3)
+        labels = layout.dof_labels()
+        if manifest["dof_labels"] != list(labels):
+            raise ZigZagBucklingArtifactError(
+                "DOF label order does not match the declared mesh")
+        arrays = _zigzag_buckling_arrays(directory, manifest, labels,
+                                         layout.element_count,
+                                         layout.ply_count)
+        versions = manifest["versions"]
+        if (not isinstance(versions, dict) or not versions
+                or not all(isinstance(key, str) and isinstance(value, str)
+                           for key, value in versions.items())):
+            raise ZigZagBucklingArtifactError("invalid version record")
+        diagnostics = manifest["diagnostics"]
+        if (not isinstance(diagnostics, list) or not all(
+                isinstance(item, str) for item in diagnostics)
+                or not set(diagnostics) <= set(_ZIGZAG_BUCKLING_DIAGNOSTICS)):
+            raise ZigZagBucklingArtifactError("invalid diagnostics")
+        if not isinstance(manifest["truncated"], bool):
+            raise ZigZagBucklingArtifactError("invalid truncation flag")
+        spurious = manifest["spurious_mode_count"]
+        if type(spurious) is not int or not 0 <= spurious <= layout.dof_count:
+            raise ZigZagBucklingArtifactError("invalid spurious-mode count")
+        half_waves = manifest["half_waves"]
+        if (not isinstance(half_waves, list)
+                or len(half_waves) != manifest["mode_count"]
+                or not all(type(item) is int and item >= 1
+                           for item in half_waves)):
+            raise ZigZagBucklingArtifactError("invalid half-wave numbers")
+        preload = manifest["preload_residual"]
+        if (type(preload) not in (int, float) or not math.isfinite(preload)
+                or preload < 0.0):
+            raise ZigZagBucklingArtifactError("invalid preload residual")
+        return PlateZigZagBucklingResult(
+            mesh=layout,
+            laminate=laminate,
+            ply_angles_deg=tuple(ply.angle_deg for ply in laminate.plies),
+            half_waves=tuple(half_waves),
+            critical_loads=arrays["critical_loads"],
+            modes=arrays["modes"],
+            dof_labels=labels,
+            residuals=arrays["residuals"],
+            spurious_mode_count=spurious,
+            truncated=manifest["truncated"],
+            preload_residual=float(preload),
+            prebuckling_ply_stresses=arrays["prebuckling_ply_stresses"],
+            diagnostics=tuple(diagnostics),
+            versions=dict(versions),
+            input_hash=manifest["input_hash"],
+            model=spec,
+        )
+    except ZigZagBucklingArtifactError:
+        raise
+    except (OSError, ValueError, SyntaxError, TypeError, KeyError,
+            RuntimeError, EOFError, BadZipFile, struct.error,
+            zlib.error) as error:
+        raise ZigZagBucklingArtifactError(
+            f"invalid zig-zag buckling result artifact: {error}") from error
