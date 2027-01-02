@@ -2162,8 +2162,9 @@ def test_buckling_c3_classifier_semantics(label, aoh, buckling_battery):
     The thickness-normalized w share of every returned mode exceeds 0.2
     (the membrane ghosts stay below; at the battery's h = 1 the normalized
     and Euclidean shares coincide), the bottom/top-row w(x)
-    correlation of a y-symmetric mode exceeds 0.8 (NaN proceeds, the
-    solver's own semantics), and the bottom-row half-wave count under
+    correlation of a y-symmetric mode exceeds 0.8 (a row with zero
+    range is unclassifiable and skipped before the correlation -- the
+    declaration-face case), and the bottom-row half-wave count under
     the 0.05 max|w| threshold labels m -- all recomputed here from the
     returned mode shapes.
     """
@@ -2391,9 +2392,9 @@ def test_buckling_envelope_round_trip_and_contract():
     The pattern-mounted schema face is an honest empty-truncated solve:
     hard_simply_supported pins the w ring, so the bottom and top node
     rows carry no free w and the frozen strip-calibre classifier of the
-    battery labels nothing on this model (every mode's Euclidean
-    w-amplitude share stays below 0.2 -- the 032 overconstrained
-    precedent).  The battery cells carry the classified capability;
+    battery labels nothing on this model (every mode's w share stays
+    below 0.2 -- the 032 overconstrained precedent).  The battery cells
+    carry the classified capability;
     this face pins the declaration contract, the pre-buckling leg and
     the empty-truncated result semantics.  On larger plates bending-
     dominated modes do exceed the share; they are skipped as
@@ -2737,3 +2738,289 @@ def test_buckling_share_does_not_follow_the_length_unit(s_L, s_E):
     assert declared.diagnostics == ("buckling_truncated",
                                     "buckling_unclassifiable_modes")
     assert declared.spurious_mode_count == 671
+
+
+# --- ANF-033 PR C: versioned buckling result artifacts (schema 1.17) --------
+
+def test_buckling_artifact_round_trip(tmp_path):
+    """Save and load a 1.17 buckling artifact; every field survives.
+
+    The pattern-mounted declaration face returns the empty-truncated result
+    (the classifier reads rows the bending rule pins), so ``mode_count 0``
+    is the common artifact: the three mode arrays are empty and round-trip
+    as zero-size float64 members, and the envelope -- ``compression_nx``
+    included -- revalidates to the same input hash.
+    """
+    pytest.importorskip("scipy.linalg")
+    from anf.zigzag import (load_zigzag_buckling_result,
+                            save_zigzag_buckling_result)
+    result = solve_laminated_plate_zigzag_buckling(_buckling_document())
+    assert result.mode_count == 0
+    directory = save_zigzag_buckling_result(result, tmp_path,
+                                            "buckling-result")
+    assert sorted(path.name for path in directory.iterdir()) == [
+        "arrays.npz", "manifest.json"]
+    restored = load_zigzag_buckling_result(directory)
+    assert restored.input_hash == result.input_hash
+    assert restored.mode_count == result.mode_count
+    assert restored.half_waves == result.half_waves == ()
+    assert restored.spurious_mode_count == result.spurious_mode_count
+    assert restored.truncated == result.truncated is True
+    assert restored.diagnostics == result.diagnostics
+    assert restored.preload_residual == result.preload_residual
+    assert restored.dof_labels == result.dof_labels
+    assert restored.versions == result.versions
+    assert restored.verification_status == result.verification_status
+    assert restored.model.schema_version == "1.17"
+    for name in ("critical_loads", "modes", "residuals",
+                 "prebuckling_ply_stresses"):
+        assert np.array_equal(getattr(restored, name), getattr(result, name))
+    assert restored.critical_loads.shape == (0,)
+    assert restored.modes.shape == (len(result.dof_labels), 0)
+    assert restored.residuals.shape == (0,)
+    assert restored.prebuckling_ply_stresses.shape == (
+        result.mesh.element_count, result.mesh.ply_count)
+    for name in ("critical_loads", "modes", "residuals"):
+        assert getattr(restored, name).flags.writeable is False
+    manifest = json.loads((directory / "manifest.json").read_text())
+    assert set(manifest) == {
+        "schema_version", "kind", "model", "input_hash", "mode_count",
+        "half_waves", "spurious_mode_count", "truncated",
+        "preload_residual", "diagnostics", "versions", "dof_labels",
+        "arrays", "arrays_sha256"}
+    assert manifest["kind"] == "buckling_result"
+    assert (manifest["mode_count"], manifest["half_waves"]) == (0, [])
+    assert manifest["model"]["loads"] == {"compression_nx": 1.0}
+    assert manifest["dof_labels"][0] == "node0/ux0"
+    assert sorted(np.load(directory / "arrays.npz").files) == [
+        "critical_loads", "modes", "prebuckling_ply_stresses", "residuals"]
+
+
+def test_buckling_artifact_rejects_fixture_results(tmp_path):
+    """Internal-entry fixtures carry no declaration and cannot publish."""
+    pytest.importorskip("scipy.linalg")
+    from anf.zigzag import ZigZagBucklingArtifactError
+    from anf.zigzag import save_zigzag_buckling_result
+    result = _solve_zigzag_buckling(
+        {"lx": 4.0, "ly": 1.0, "nx": 4, "ny": 1,
+         "material": _battery_material(LAYUPS["0100"]), "orientation": None},
+        _strip_supports(4), {"compression_nx": 1.0}, 3)
+    assert result.model is None
+    with pytest.raises(ZigZagBucklingArtifactError):
+        save_zigzag_buckling_result(result, tmp_path, "fixture")
+    assert not (tmp_path / "fixture").exists()      # nothing left behind
+    for bad in ("../escape", "a/b", "", ".", ".."):
+        with pytest.raises(ZigZagBucklingArtifactError):
+            save_zigzag_buckling_result(result, tmp_path, bad)
+
+
+def _classified_fixture():
+    """A classified strip result carrying a validated declaration.
+
+    The battery's configuration (a/h = 10, nx = 12, free end rows) is not
+    declarable -- the declaration face pins the rows the classifier reads
+    -- so the reader's non-empty branch is exercised with a fixture solved
+    through the internal entry that carries the envelope of the matching
+    schema 1.17 strip declaration and its canonical input hash, attached
+    the way the public entry attaches them.  The envelope is the
+    declaration's (pattern-mounted); the arrays are the strip's.
+    """
+    document = _buckling_document(model={
+        "lx": 10.0, "ly": 1.0, "nx": 12, "ny": 1,
+        "material": _battery_material(LAYUPS["0100"])})
+    spec = validate_laminated_plate_zz_buckling_model(document)
+    result = _solve_zigzag_buckling(
+        spec.model, _strip_supports(12), spec.loads, spec.modes,
+        input_hash=canonical_laminated_plate_zz_buckling_input_hash(spec))
+    object.__setattr__(result, "model", spec)
+    return result
+
+
+def test_buckling_artifact_round_trip_of_a_classified_fixture(tmp_path):
+    """The reader's non-empty branch: three labelled modes survive."""
+    pytest.importorskip("scipy.linalg")
+    from anf.zigzag import load_zigzag_buckling_result
+    from anf.zigzag import save_zigzag_buckling_result
+    result = _classified_fixture()
+    assert result.half_waves == (1, 2, 3)
+    directory = save_zigzag_buckling_result(result, tmp_path, "strip")
+    restored = load_zigzag_buckling_result(directory)
+    assert restored.input_hash == result.input_hash
+    assert restored.half_waves == (1, 2, 3)
+    assert restored.mode_count == 3
+    assert restored.truncated is False
+    assert restored.diagnostics == ()
+    assert restored.spurious_mode_count == result.spurious_mode_count
+    assert restored.critical_loads.shape == (3,)
+    assert restored.modes.shape == (len(result.dof_labels), 3)
+    assert restored.residuals.shape == (3,)
+    for name in ("critical_loads", "modes", "residuals",
+                 "prebuckling_ply_stresses"):
+        assert np.array_equal(getattr(restored, name), getattr(result, name))
+    for name in ("critical_loads", "modes", "residuals"):
+        assert getattr(restored, name).flags.writeable is False
+    manifest = json.loads((directory / "manifest.json").read_text())
+    assert (manifest["mode_count"], manifest["half_waves"]) == (3, [1, 2, 3])
+    assert manifest["arrays"]["modes"]["shape"] == [
+        len(result.dof_labels), 3]
+
+
+@pytest.mark.parametrize(("name", "message"), [
+    ("critical_loads", "critical loads must be positive"),
+    ("residuals", "eigenpair residuals must be nonnegative"),
+])
+def test_buckling_artifact_rejects_impossible_classified_values(
+        name, message, tmp_path):
+    """Digest-consistent rewrites of a classified artifact.
+
+    A non-positive critical load or a negative residual cannot come from
+    the solver; the reader's value checks catch them although the array
+    digest was refreshed.
+    """
+    pytest.importorskip("scipy.linalg")
+    from anf.zigzag import ZigZagBucklingArtifactError
+    from anf.zigzag import load_zigzag_buckling_result
+    from anf.zigzag import save_zigzag_buckling_result
+    root = tmp_path / name
+    root.mkdir()
+    directory = save_zigzag_buckling_result(_classified_fixture(),
+                                            root, "strip")
+    _rewrite_arrays(name, lambda array: -array)(directory)
+    with pytest.raises(ZigZagBucklingArtifactError) as info:
+        load_zigzag_buckling_result(directory)
+    assert message in str(info.value)
+
+
+def _tampered_buckling_artifact(tmp_path, mutate):
+    """Save one artifact, mutate it, return the directory."""
+    from anf.zigzag import save_zigzag_buckling_result
+    result = solve_laminated_plate_zigzag_buckling(_buckling_document())
+    directory = save_zigzag_buckling_result(result, tmp_path,
+                                            "buckling-result")
+    mutate(directory)
+    return directory
+
+
+def _rewrite_manifest(directory, **changes):
+    """Edit manifest.json fields in place."""
+    path = directory / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest.update(changes)
+    path.write_text(json.dumps(manifest, indent=2) + "\n")
+
+
+def _drop_manifest_field(field):
+    def mutate(directory):
+        path = directory / "manifest.json"
+        manifest = json.loads(path.read_text())
+        del manifest[field]
+        path.write_text(json.dumps(manifest, indent=2) + "\n")
+    return mutate
+
+
+def _replace_manifest_text(old, new):
+    def mutate(directory):
+        path = directory / "manifest.json"
+        path.write_text(path.read_text().replace(old, new, 1))
+    return mutate
+
+
+def _rewrite_arrays(name, mutate_array):
+    """Replace one array member and refresh the manifest digest.
+
+    This tamperer recomputes ``arrays_sha256``, so the digest gate passes
+    and the reader's own checks are what must catch the change.
+    """
+    from hashlib import sha256
+    from io import BytesIO
+
+    def mutate(directory):
+        path = directory / "arrays.npz"
+        arrays = dict(np.load(path))
+        arrays[name] = mutate_array(arrays[name])
+        stream = BytesIO()
+        np.savez_compressed(stream, **arrays)
+        data = stream.getvalue()
+        path.write_bytes(data)
+        _rewrite_manifest(directory,
+                          arrays_sha256=sha256(data).hexdigest())
+    return mutate
+
+
+@pytest.mark.parametrize(("label", "mutate", "message"), [
+    ("digest",
+     lambda d: (d / "arrays.npz").write_bytes(b"tampered"),
+     "array digest does not match the manifest"),
+    ("schema_version",
+     _replace_manifest_text('"1.17"', '"1.6"'),
+     "unsupported zig-zag buckling result schema"),
+    ("kind",
+     _replace_manifest_text('"buckling_result"', '"modal_result"'),
+     "incomplete zig-zag buckling manifest"),
+    ("missing_field", _drop_manifest_field("preload_residual"),
+     "incomplete zig-zag buckling manifest"),
+    ("unexpected_entry",
+     lambda d: (d / "extra.txt").write_text("x"),
+     "unexpected zig-zag buckling artifact entries"),
+    ("labels",
+     _replace_manifest_text('"node0/ux0"', '"node0/w"'),
+     "DOF label order does not match the declared mesh"),
+    ("input_hash",
+     _replace_manifest_text('"input_hash": "', '"input_hash": "0'),
+     "input hash does not match the model"),
+    ("half_waves", lambda d: _rewrite_manifest(d, half_waves=[1]),
+     "invalid half-wave numbers"),
+    ("diagnostics", lambda d: _rewrite_manifest(d, diagnostics=["bogus"]),
+     "invalid diagnostics"),
+    ("truncated", lambda d: _rewrite_manifest(d, truncated="yes"),
+     "invalid truncation flag"),
+    ("preload_residual",
+     lambda d: _rewrite_manifest(d, preload_residual=-1.0),
+     "invalid preload residual"),
+    ("spurious", lambda d: _rewrite_manifest(d, spurious_mode_count=-1),
+     "invalid spurious-mode count"),
+    ("versions", lambda d: _rewrite_manifest(d, versions={"anf": 1}),
+     "invalid version record"),
+    ("prebuckling_sign",
+     _rewrite_arrays("prebuckling_ply_stresses", lambda a: -a),
+     "pre-buckling stresses must be compressive"),
+    ("prebuckling_nan",
+     _rewrite_arrays("prebuckling_ply_stresses",
+                     lambda a: np.full_like(a, np.nan)),
+     "zig-zag buckling arrays must be finite"),
+    ("prebuckling_shape",
+     _rewrite_arrays("prebuckling_ply_stresses", lambda a: a[:, :1]),
+     "NPY dtype, order or shape does not match the model"),
+])
+def test_buckling_artifact_tamper_negative(label, mutate, message, tmp_path):
+    pytest.importorskip("scipy.linalg")
+    from anf.zigzag import ZigZagBucklingArtifactError
+    from anf.zigzag import load_zigzag_buckling_result
+    with pytest.raises(ZigZagBucklingArtifactError) as info:
+        load_zigzag_buckling_result(
+            _tampered_buckling_artifact(tmp_path, mutate))
+    assert message in str(info.value)
+
+
+def test_buckling_results_schema_file_and_inventory():
+    schema_path = ROOT / "schemas" / "buckling-results-v1.17.json"
+    if not schema_path.exists():
+        pytest.skip("schemas ship in the sdist only")
+    schema = json.loads(schema_path.read_text())
+    assert schema["properties"]["schema_version"]["const"] == "1.17"
+    assert schema["properties"]["kind"]["const"] == "buckling_result"
+    assert set(schema["required"]) == {
+        "schema_version", "kind", "model", "input_hash", "mode_count",
+        "half_waves", "spurious_mode_count", "truncated",
+        "preload_residual", "diagnostics", "versions", "dof_labels",
+        "arrays", "arrays_sha256"}
+    assert set(schema["properties"]["arrays"]["required"]) == {
+        "critical_loads", "modes", "residuals", "prebuckling_ply_stresses"}
+    assert schema["properties"]["diagnostics"]["items"]["enum"] == [
+        "buckling_truncated", "buckling_unclassifiable_modes"]
+    assert schema["properties"]["dof_labels"]["items"]["type"] == "string"
+    inventory = json.loads(
+        (ROOT / ".github" / "workflows" / "release-files.json").read_text())
+    for name in ("schemas/model-v1.17.json",
+                 "schemas/buckling-results-v1.17.json"):
+        assert name in inventory["source_distribution"]

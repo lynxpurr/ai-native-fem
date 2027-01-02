@@ -393,6 +393,39 @@ published last, arrays digest-checked, the reader pinning schema 1.16);
 no CLI or MCP surface. See [Zig-zag modal
 analysis](methods.md#zig-zag-modal-analysis).
 
+## Zig-zag buckling analysis in 0.4.0
+
+Schema 1.17 opens the linear buckling surface of the zig-zag family: the
+same element as the 1.15 statics with the geometric stiffness of the
+recovered pre-buckling membrane state (the declared `compression_nx` as
+consistent end-line loads under the y-symmetric uniform idealization,
+`sigma_x0` per element and ply, `K_g = integral sigma_x0 G^T G dV`), a
+dense generalized eigensolve `K phi = lambda G phi` with `G = -K_g` under
+the family's 2400-DOF cap, and the strip-calibre classifier — the
+thickness-normalized `w` share at 0.2 as the ghost filter (the share
+does not follow the length unit), the bottom/top-row correlation at 0.8
+as the y-symmetry test, the bottom-row half-wave count as `m`. The
+frozen battery covers the two palindromic stacks ([0/90/0] at nx = 91,
+[0/90/90/0] at nx = 79) over a/h {4, 10, 20, 50, 100} against a
+clean-room initial-stress strip reference: the m = 1 critical load within
+1.5% thick, 0.5% at a/h 10 and 20, 1.5% at 50 and 5% at 100 (measured
+worst +2.42%), the m = 2 / m = 3 closures within 2.5% / 1.5% / 5.5%,
+eigenpair residuals within 2e-7 and the pre-buckling stress recovery
+within 1e-9 of the analytic uniform field. Both schema bending rules pin
+the boundary `w` ring the classifier reads, so a declaration returns the
+honest empty result (`mode_count 0`, `truncated` true, the
+`buckling_unclassifiable_modes` diagnostic when bending-dominated modes
+are present) and the supports must leave the uniform shortening
+realizable (`ux0` fixed on the x = 0 column only); the classified
+capability is the battery's through the internal entry, and a classifier
+for pattern-mounted plates is a later design block. Results serialize as
+versioned `buckling-results-v1.17` artifacts through the family module
+(manifest published last, arrays digest-checked, the reader revalidating
+the envelope, the input hash, the DOF labels, the array shapes and the
+value ranges); no CLI or MCP surface. See [Zig-zag buckling
+analysis](methods.md#zig-zag-buckling-analysis) and [the buckling
+guide](buckling.md#zig-zag-laminated-plates-schema-117).
+
 ## Plate research
 
 The rectangular MITC4 implementation covers hard simply supported edges under

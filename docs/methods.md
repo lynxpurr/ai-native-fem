@@ -418,3 +418,72 @@ after revalidating the declaration, the input hash, the DOF label order,
 the array shapes and the digest. See the
 [model format](model-format.md), the [modal guide](modal.md) and the
 [validation record](validation.md).
+
+## Zig-zag buckling analysis
+
+`anf.zigzag.solve_laminated_plate_zigzag_buckling` (schema 1.17
+`laminated_plate_zz`, design record D47) solves the linear bifurcation
+problem `K phi = lambda (-K_G) phi` of the same zig-zag element. The
+geometric stiffness `anf.zigzag.zigzag_element_geometric` is
+`integral of sigma_x0(z) G^T G dV` over the three x-gradients of the
+kinematics — the membrane x-gradients of the ux and uy through-thickness
+bases and `w,x` — with the pre-buckling stress `sigma_x0` constant per
+ply, integrated on the same Gauss skeleton as the stiffness element. The
+pre-buckling idealization is the y-symmetric uniform membrane state of
+the palindromic cross-ply stacks: the declared `compression_nx` (N/m,
+compression positive) enters as consistent end-line loads on the ux basis
+of the two x-end columns with every uy DOF held at zero (the plane-strain
+strip of the reference), the per-ply traction family
+`sigma_0(k) = Qbar_11(k) eps_0` with
+`eps_0 = -compression_nx / sum_k Qbar_11(k) h_k` is recovered per element
+and ply, and `K_G` is assembled from it. The buckling eigenproblem runs
+on the declared supports with uy free (the `u_y,x` geometric term is a
+general-plate physics path): `K_G` is negative semidefinite under
+compression and cannot serve as the B matrix, so the solve is
+`eigh(-K_G, K)` and the largest mu gives the smallest critical load
+`lambda = 1/mu`. The analysis block is `{"type": "buckling", "modes": n}`
+with `n` from 1 to 20 (default 3); every prescribed support value must be
+zero; and the supports must leave the uniform pre-buckling shortening
+`u_x = eps_0 x` realizable — `ux0` may be fixed on the x = 0 column only,
+so `bending: clamped` and `inplane_mount: edge_fixed` are rejected
+(`unsupported_constraint`), as is a prescribed `ux0` off that column.
+
+The classifier is the strip calibre of the battery: a mode is a
+candidate when its thickness-normalized `w` share reaches 0.2 (the
+membrane ghosts below it form a leading prefix counted in
+`spurious_mode_count`). The share is taken on the mode vector with the
+`ux_k` / `uy_k` coefficients weighted by `h^k` (they multiply `z^k`, so
+a plain Euclidean share would follow the length unit and read every mode
+of an SI plate as a ghost); y-symmetric
+when the bottom and top node rows of `w(x)` correlate above 0.8, and
+labelled `m` by the bottom-row half-wave count under the `0.05 max|w|`
+threshold; the first mode labelled for one `m` is its smallest load. The
+classifier reads the `j = 0` and `j = ny` rows, and both schema bending
+rules pin the boundary `w` ring: a row with zero range has neither a
+correlation nor a half-wave structure, so such a mode is unclassifiable
+and skipped. A declaration therefore returns the honest empty-truncated
+result (`mode_count` 0, `truncated` true, with the
+`buckling_unclassifiable_modes` diagnostic when bending-dominated modes
+were present); the classified capability is the battery's, through the
+internal entry. The result contract is
+`anf.zigzag.PlateZigZagBucklingResult`: `critical_loads` (the declared
+`compression_nx` times the positive load factor, one per labelled `m`),
+`half_waves`, the full-layout modes with `"node3/uy1"` labels and a
+positive largest component, the per-mode residuals
+`||K phi - lambda G phi|| / (||K phi|| + lambda ||G phi||)`, the
+recovered `prebuckling_ply_stresses` and `preload_residual`; the error
+codes follow the schema 1.6 chassis. The result serializes through the
+family module: `anf.zigzag.save_zigzag_buckling_result` writes the
+versioned `buckling-results-v1.17` artifact directory (manifest last,
+arrays digest-checked) and `anf.zigzag.load_zigzag_buckling_result`
+restores it after revalidating the declaration, the input hash, the DOF
+label order, the array shapes, the digest and the value ranges. The
+battery covers the two palindromic stacks `[0/90/0]` (nx = 91) and
+`[0/90/90/0]` (nx = 79) over `a/h` in {4, 10, 20, 50, 100} against a
+clean-room initial-stress (x, z) strip reference (per-layer exponential
+matrix with the constants of the full 3D compliance inverse; the
+shallowest compressive root of the face/interface determinant over all
+sign-change brackets); asymmetric stacks, shear loading and post-buckling
+are out of scope. See the
+[model format](model-format.md), the [buckling guide](buckling.md) and the
+[validation record](validation.md).
