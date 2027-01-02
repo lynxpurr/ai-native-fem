@@ -7,7 +7,7 @@ input normalization, load-scale-independent residuals, numeric range failures
 and rejection of non-finite or unbalanced solutions: 67 cases in total, passing
 in both Linux environments. CI builds distributions and
 runs tests against the installed wheel outside the checkout.
-This record covers the tested prototype and the additions through 0.3.0. It
+This record covers the tested prototype and the additions through 0.4.0. It
 does not certify another development version of ANF. See [methods](methods.md) for
 equations and restrictions.
 
@@ -723,7 +723,7 @@ thin-limit records 0.980/0.995/0.9987 of the Kirchhoff load at a/h =
 equivalence — the recovered per-element per-ply `sigma_x0` within 1e-9 of
 the analytic uniform membrane field (measured max 1.1e-10), the preload
 free-DOF residual within the chassis 1e-8 (measured max 1.5e-13) and the
-classified eigenpair residual within 2e-7 (measured max 8.5e-11). The
+classified eigenpair residual within 2e-7 (measured max 9.8e-11). The
 classifier semantics are recomputed from the returned mode shapes (the
 thickness-normalized `w` share at least 0.2, the bottom/top-row
 correlation above 0.8, the bottom-row half-wave count under the 0.05
